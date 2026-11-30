@@ -1,12 +1,23 @@
 {
   "name": "@unblocklabs/unblock-codex-prompt",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Manage a shared fleet prompt for an OpenClaw agent on Codex and Claude CLI.",
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
-  "exports": { ".": { "types": "./dist/index.d.ts", "import": "./dist/index.js" } },
-  "files": ["dist/", "openclaw.plugin.json", "README.md", "RELEASING.md", "LICENSE"],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist/",
+    "openclaw.plugin.json",
+    "README.md",
+    "RELEASING.md",
+    "LICENSE"
+  ],
   "scripts": {
     "build": "tsc -p tsconfig.json && node scripts/build-codex-bridge.mjs",
     "check": "tsc -p tsconfig.json --noEmit",
@@ -17,7 +28,10 @@
     "release:check": "node scripts/check-release-version.mjs",
     "prepack": "npm run build"
   },
-  "dependencies": { "acorn": "^8.18.0", "toml-eslint-parser": "^1.0.3" },
+  "dependencies": {
+    "acorn": "^8.18.0",
+    "toml-eslint-parser": "^1.0.3"
+  },
   "devDependencies": {
     "@openclaw/plugin-inspector": "^0.3.25",
     "@types/node": "^22.0.0",
@@ -25,21 +39,57 @@
     "openclaw": "2026.10.9",
     "typescript": "^5.9.3"
   },
-  "peerDependencies": { "openclaw": ">=2026.10.5" },
-  "peerDependenciesMeta": { "openclaw": { "optional": true } },
-  "openclaw": {
-    "extensions": ["./dist/index.js"],
-    "install": { "npmSpec": "@unblocklabs/unblock-codex-prompt", "defaultChoice": "npm", "minHostVersion": ">=2026.10.5" },
-    "release": { "publishToClawHub": false, "publishToNpm": true },
-    "compat": { "pluginApi": ">=2026.10.5", "minGatewayVersion": ">=2026.10.5" },
-    "build": { "openclawVersion": "2026.10.9", "pluginSdkVersion": "2026.10.9" }
+  "peerDependencies": {
+    "openclaw": ">=2026.10.5"
   },
-  "engines": { "node": ">=22.22.3" },
-  "publishConfig": { "access": "public" },
+  "peerDependenciesMeta": {
+    "openclaw": {
+      "optional": true
+    }
+  },
+  "openclaw": {
+    "extensions": [
+      "./dist/index.js"
+    ],
+    "install": {
+      "npmSpec": "@unblocklabs/unblock-codex-prompt",
+      "defaultChoice": "npm",
+      "minHostVersion": ">=2026.10.5"
+    },
+    "release": {
+      "publishToClawHub": false,
+      "publishToNpm": true
+    },
+    "compat": {
+      "pluginApi": ">=2026.10.5",
+      "minGatewayVersion": ">=2026.10.5"
+    },
+    "build": {
+      "openclawVersion": "2026.10.9",
+      "pluginSdkVersion": "2026.10.9"
+    }
+  },
+  "engines": {
+    "node": ">=22.22.3"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "license": "MIT",
   "author": "Unblock Labs",
-  "keywords": ["openclaw", "openclaw-plugin", "codex", "claude-cli", "prompt"],
-  "repository": { "type": "git", "url": "git+https://github.com/unblocklabs-ai/unblock-codex-prompt.git" },
-  "bugs": { "url": "https://github.com/unblocklabs-ai/unblock-codex-prompt/issues" },
+  "keywords": [
+    "openclaw",
+    "openclaw-plugin",
+    "codex",
+    "claude-cli",
+    "prompt"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/unblocklabs-ai/unblock-codex-prompt.git"
+  },
+  "bugs": {
+    "url": "https://github.com/unblocklabs-ai/unblock-codex-prompt/issues"
+  },
   "homepage": "https://github.com/unblocklabs-ai/unblock-codex-prompt#readme"
 }

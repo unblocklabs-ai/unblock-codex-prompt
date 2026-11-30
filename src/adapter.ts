@@ -32,6 +32,21 @@ const SPLIT_PERSONA_CONTEXT_HASHES = {
   buildCodexThreadConfiguration: "f485f775aef22bbc670f2beeb6a6742a9f371736f464cd03fd070812c95aecc2",
   splitCodexExtraSystemPrompt: "3c7c1f37252269c00218f7cbd4c21425a9d81014429dbd6b00f9252b6ea097a0",
 };
+// 2026.11.12 extracts OpenClaw's generic instructions into resolveCodexOpenClawBaseInstructions
+// and placeCodexBaseInstructions, which runs after buildCodexThreadConfiguration in thread/start
+// and thread/resume and would otherwise prepend OpenClaw's base into <thread_policy> whenever
+// config.toml authors model_instructions_file.
+const BASE_PLACEMENT_CONTEXT_HASHES = {
+  ...SPLIT_PERSONA_CONTEXT_HASHES,
+  buildDeveloperInstructions: "cff5a99457b10ff641b86e755e633eec23589faf7f152b7fae25ea9cd15f70e1",
+  buildCodexWorkspaceBootstrapContext: "9a4d4e6fb2f12d300e02cafd280c9b71f7f38d18a1b519416551d9f7cf856897",
+  renderCodexSkillsInstructions: "36a5ef969f1978910d741cc8cecbea3f6aa720a9cec320d9a840810b634cb02b",
+  prepareCodexAttemptContext: "ef2bccce22612863e95e6cd928b3695927becb25daefcbd84c4e5894a2064360",
+  buildCodexThreadConfiguration: "a03018bee49d0aa23a9d2c8cea21fcbf66f93a45e6379fbe0d55989680874603",
+  resolveCodexOpenClawBaseInstructions: "159dc3d22aebcc99a19d41d4c992be9d1de295a5e647effc7c43aa2a636df7df",
+  placeCodexBaseInstructions: "6bc14dbf1910f21cb09faf27f3a9ddfa720cd38168d9ccbe2c67ab47e581d22b",
+};
+type AdapterLayout = "refreshable" | "splitPersona" | "basePlacement";
 type AdapterFunction = { node: FunctionDeclaration; bundle: number };
 /** packageVersion (recorded since 0.4) lets restore tell an updater's replacement from a foreign edit. */
 type Receipt = ({ schema: 1; packageDir: string } & PatchedFile) | { schema: 2; packageDir: string; packageVersion?: string; files: PatchedFile[] };
@@ -158,13 +173,21 @@ export function patchAdapterSources(sources: string[], agentDir: string, agentId
     throw new Error(`Unsupported Codex context layout; live agent context requires @openclaw/codex >=${MINIMUM_OPENCLAW}`);
   }
   const workspace = find("buildCodexWorkspaceBootstrapContext");
-  const splitPersona = sha256(sources[workspace.bundle]!.slice(workspace.node.start, workspace.node.end)) === SPLIT_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext;
+  const workspaceHash = sha256(sources[workspace.bundle]!.slice(workspace.node.start, workspace.node.end));
+  const layout: AdapterLayout = workspaceHash === BASE_PLACEMENT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+    ? "basePlacement"
+    : workspaceHash === SPLIT_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+      ? "splitPersona"
+      : "refreshable";
   const prefix = bridgePrefix(agentDir, agentId);
-  return patchOperationalAdapter(patchRefreshableAdapter(sources, find, prefix, splitPersona), prefix, splitPersona);
+  return patchOperationalAdapter(patchRefreshableAdapter(sources, find, prefix, layout), prefix, layout);
 }
 
-function patchRefreshableAdapter(sources: string[], find: (name: string) => AdapterFunction, prefix: string, splitPersona: boolean) {
-  for (const [name, expected] of Object.entries(splitPersona ? SPLIT_PERSONA_CONTEXT_HASHES : REFRESHABLE_CONTEXT_HASHES)) {
+function patchRefreshableAdapter(sources: string[], find: (name: string) => AdapterFunction, prefix: string, layout: AdapterLayout) {
+  const splitPersona = layout !== "refreshable";
+  const basePlacement = layout === "basePlacement";
+  const expectedHashes = basePlacement ? BASE_PLACEMENT_CONTEXT_HASHES : splitPersona ? SPLIT_PERSONA_CONTEXT_HASHES : REFRESHABLE_CONTEXT_HASHES;
+  for (const [name, expected] of Object.entries(expectedHashes)) {
     const { node, bundle } = find(name);
     if (sha256(sources[bundle]!.slice(node.start, node.end)) !== expected) {
       throw new Error("Unsupported Codex context assembly: " + name + "; review the changed upstream function before syncing");
@@ -181,7 +204,7 @@ function patchRefreshableAdapter(sources: string[], find: (name: string) => Adap
   // turn with the new base; Codex keeps base instructions out of history and compaction. The
   // model_instructions_file pointer to the same file remains the fallback.
   const threadWrapper = `function buildCodexThreadConfiguration(params, options) {
-  const base = unblockBaseInstructions(params, options);
+  const base = ${basePlacement ? "isCodexRingZeroThread(params, options?.hostSystemAgentActive) ? null : " : ""}unblockBaseInstructions(params, options);
   const request = unblockOriginalThreadConfiguration(params, options);
   return base === null ? request : { ...request, baseInstructions: base };
 }
@@ -231,6 +254,35 @@ function patchRefreshableAdapter(sources: string[], find: (name: string) => Adap
     { bundle: workspace.bundle, start: workspace.node.start, end: workspace.node.end, text: wrapper + originalWorkspace },
     { bundle: thread.bundle, start: thread.node.start, end: thread.node.end, text: threadWrapper + originalThread },
   ];
+  if (basePlacement) {
+    const resolveBase = find("resolveCodexOpenClawBaseInstructions");
+    const originalResolveBase = sources[resolveBase.bundle]!.slice(resolveBase.node.start, resolveBase.node.end)
+      .replace("function resolveCodexOpenClawBaseInstructions(", "function unblockOriginalResolveCodexOpenClawBaseInstructions(");
+    const resolveBaseWrapper = `function resolveCodexOpenClawBaseInstructions(params, options) {
+  if (unblockFrozenPolicy(params) !== null) return void 0;
+  return unblockOriginalResolveCodexOpenClawBaseInstructions(params, options);
+}
+`;
+    const placeBase = find("placeCodexBaseInstructions");
+    const originalPlaceBase = sources[placeBase.bundle]!.slice(placeBase.node.start, placeBase.node.end)
+      .replace("function placeCodexBaseInstructions(", "function unblockOriginalPlaceCodexBaseInstructions(");
+    const placeBaseWrapper = `function placeCodexBaseInstructions(params, options, developerInstructions, ringZero) {
+  if (isCodexRingZeroThread(params, options.hostSystemAgentActive)) {
+    return unblockOriginalPlaceCodexBaseInstructions(params, options, developerInstructions, ringZero);
+  }
+  const base = unblockBaseInstructions(params, options);
+  if (base === null) return unblockOriginalPlaceCodexBaseInstructions(params, options, developerInstructions, ringZero);
+  return {
+    baseInstructions: base,
+    developerInstructions: renderCodexThreadPolicy(developerInstructions),
+  };
+}
+`;
+    edits.push(
+      { bundle: resolveBase.bundle, start: resolveBase.node.start, end: resolveBase.node.end, text: resolveBaseWrapper + originalResolveBase },
+      { bundle: placeBase.bundle, start: placeBase.node.start, end: placeBase.node.end, text: placeBaseWrapper + originalPlaceBase },
+    );
+  }
   return sources.map((source, bundle) => {
     const selected = edits.filter(edit => edit.bundle === bundle).sort((a, b) => b.start - a.start);
     for (const edit of selected) source = source.slice(0, edit.start) + edit.text + source.slice(edit.end);
@@ -245,11 +297,17 @@ const OPERATIONAL_HASHES = {
   refreshCodexThreadPolicy: "69d6e9903896c77e71542957dbadddaca5d3cbb4d7cd56b8ff0de2a5ca42b995",
 };
 
-function patchOperationalAdapter(sources: string[], prefix: string, splitPersona: boolean) {
+function patchOperationalAdapter(sources: string[], prefix: string, layout: AdapterLayout) {
+  const splitPersona = layout !== "refreshable";
+  const basePlacement = layout === "basePlacement";
   const functionsByBundle = sources.map(source => parse(source, { ecmaVersion: "latest", sourceType: "module" }).body
     .filter(node => node.type === "FunctionDeclaration"));
   const names = functionsByBundle.flat().map(node => node.id?.name);
-  const hashes = splitPersona ? { ...OPERATIONAL_HASHES,
+  const hashes = basePlacement ? { ...OPERATIONAL_HASHES,
+    buildTurnStartParams: "734558ecc9adf1193ea338a848d032140a36a5a64cc4f8461a988b7c02771e1a",
+    resumeExistingCodexThread: "3632b8872027a4aaed62ba1eb8a9f9f45a6b5b72d78e49fddc4dca06d44ec042",
+    refreshCodexThreadPolicy: "1d4b982cf47ec9ea6f09a6d90d3fe1b53a43f7d50cb4fcb719911de94dec7ff7",
+  } : splitPersona ? { ...OPERATIONAL_HASHES,
     buildTurnStartParams: "734558ecc9adf1193ea338a848d032140a36a5a64cc4f8461a988b7c02771e1a",
     resumeExistingCodexThread: "659dddc25b0aa3e1f3929d663879b421f6803c1bb66e9ba2f91f9d0a2dd85a61",
   } : OPERATIONAL_HASHES;

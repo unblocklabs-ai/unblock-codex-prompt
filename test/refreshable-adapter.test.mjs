@@ -401,3 +401,117 @@ test("patched buildCodexThreadConfiguration selects GPT-6.2 vs standard Codex ba
   assert.match(overrideReq.baseInstructions, /^GPT62 BASE\n\n## Memory reference\n/);
   assert.match(configFallbackReq.baseInstructions, /^GPT62 BASE\n\n## Memory reference\n/);
 });
+
+test("2026.11.12 base-placement layout overrides placeCodexBaseInstructions and suppresses OpenClaw base prompt even with model_instructions_file", async t => {
+  const bpFixture = JSON.parse(await readFile(new URL("./fixtures/adapter-base-placement.json", import.meta.url), "utf8"));
+  const bpNames = Object.keys(bpFixture.bundles);
+  const bpSources = Object.values(bpFixture.bundles);
+  const compiled = await compilePrompt("STD BASE", "/workspace", undefined, {
+    default: { text: "STD BASE", url: "https://example.test/prompt", revision: "rev-std", checkedAt: 10 },
+    gpt62: { text: "GPT62 BASE", url: "https://example.test/prompt?runtime=codex-gpt-6.2", revision: "rev-62", checkedAt: 10 },
+    primaryFamily: "default",
+  });
+  const agentDir = await enroll(t, compiled.prompt, compiled.bundle);
+  const patched = patchAdapterSources(bpSources, agentDir, "main");
+  const globals = {
+    unblockPromptCreateRequire: createRequire,
+    joinPresentSections: (...parts) => parts.filter(part => part?.trim()).join("\n\n"),
+    flattenCodexDynamicToolFunctions: specs => specs.flatMap(spec => spec.tools ?? [spec]),
+    normalizeLowercaseStringOrEmpty: value => value?.toLowerCase() ?? "",
+    asOptionalRecord: value => value && typeof value === "object" ? value : undefined,
+    shouldIncludeAgentHarnessRuntimeContext: () => true,
+    isMessageOnlyCodexSourceReply: () => false,
+    isCodexRingZeroThread: (params, hostSystemAgentActive) => Boolean(params.ringZero || hostSystemAgentActive),
+    readCodexConfigValue: (config, key) => config?.[key],
+    buildCodexBaseInstructions: () => "UPSTREAM STOCK OPENCLAW BASE",
+    usesManagedCollaboration: () => false,
+    buildCodexDefaultCollaborationPolicy: () => "<collaboration_mode>COLLAB</collaboration_mode>",
+    buildCodexRuntimeThreadConfigForRun: (_params, config) => config ?? {},
+    resolveDirectOnlyToolNamespaces: () => [],
+    resolveCodexThreadApprovalsReviewer: () => "user",
+    codexThreadSandboxOrPermissions: () => ({ sandbox: "read-only" }),
+    listToolPromptGuidance: () => [],
+    listRegisteredPluginAgentPromptGuidance: () => [],
+    buildCredentialSafetyPrompt: () => "NATIVE CREDENTIAL GUIDANCE",
+    buildDelegationGuidanceSection: () => [],
+    buildUiPresentationPrompt: () => undefined,
+    resolveMainSessionDelegationMode: () => "off",
+    deniesCodexNativeDelegation: () => false,
+    isCodexResponsesOAuthRun: () => false,
+    isSystemAgentOnlyCodexDynamicToolAllowlist: () => false,
+    shouldDisableCodexToolSearchForModel: () => false,
+  };
+  const owner = patched.map(source => {
+    const ctx = vm.createContext({ ...globals });
+    vm.runInContext(source.replace(/^import .*;\n/mu, "").replace("import.meta.url", '"file:///adapter.js"'), ctx);
+    return ctx;
+  }).find(ctx => typeof ctx.placeCodexBaseInstructions === "function");
+
+  const config = {
+    agents: { list: [{ id: "main", model: { primary: "openai/gpt-6.1-sol" } }] },
+    plugins: { entries: { "unblock-codex-prompt": { enabled: true, config: { frozenContext: true } } } },
+  };
+  const authoredOpts = {
+    config: { model_instructions_file: "/agent/codex-home/unblock-codex-prompt.md" },
+    nativeConfig: { config: { model_instructions_file: "/agent/codex-home/unblock-codex-prompt.md" } },
+    cwd: "/project",
+    appServer: { start: {}, approvalPolicy: "never" },
+  };
+
+  // Managed standard session: OpenClaw stock base is suppressed, custom base placed in baseInstructions,
+  // and developerInstructions only wraps our compact policy in <thread_policy>.
+  const stdParams = { agentId: "main", modelId: "openai/gpt-6.1-sol", extraSystemPrompt: "ROUTING", config };
+  assert.equal(owner.resolveCodexOpenClawBaseInstructions(stdParams, authoredOpts), undefined);
+  const stdCfg = owner.buildCodexThreadConfiguration(stdParams, authoredOpts);
+  const stdPlaced = owner.placeCodexBaseInstructions(stdParams, authoredOpts, stdCfg.developerInstructions, { baseInstructions: "" });
+  assert.match(stdPlaced.baseInstructions, /^STD BASE\n\n## Memory reference\n/);
+  assert.equal(stdPlaced.developerInstructions, "<thread_policy>\nROUTING\n</thread_policy>");
+  assert.doesNotMatch(stdPlaced.developerInstructions, /UPSTREAM STOCK OPENCLAW BASE/);
+
+  // Managed GPT-6.2 session switches dynamically per session modelId even with model_instructions_file set.
+  const gpt62Params = { agentId: "main", modelId: "openai/gpt-6.2-astra", extraSystemPrompt: "ROUTING", config };
+  const gpt62Placed = owner.placeCodexBaseInstructions(gpt62Params, authoredOpts, "ROUTING", { baseInstructions: "" });
+  assert.match(gpt62Placed.baseInstructions, /^GPT62 BASE\n\n## Memory reference\n/);
+  assert.equal(gpt62Placed.developerInstructions, "<thread_policy>\nROUTING\n</thread_policy>");
+
+  // Lightweight managed session gets policy-only base.
+  const lightPlaced = owner.placeCodexBaseInstructions({ ...gpt62Params, bootstrapContextMode: "lightweight" }, authoredOpts, "ROUTING", { baseInstructions: "" });
+  assert.equal(lightPlaced.baseInstructions, "GPT62 BASE");
+
+  // Ring-zero managed thread preserves OpenClaw's empty baseInstructions contract.
+  const rzParams = { ...stdParams, ringZero: true };
+  const rzCfg = owner.buildCodexThreadConfiguration(rzParams, authoredOpts);
+  assert.equal("baseInstructions" in rzCfg, false);
+  const rzPlaced = owner.placeCodexBaseInstructions(rzParams, authoredOpts, "RZ", { baseInstructions: "" });
+  assert.equal(rzPlaced.baseInstructions, "");
+  assert.equal(rzPlaced.developerInstructions, "<thread_policy>\nRZ\n</thread_policy>");
+
+  // Unmanaged agent falls through to upstream behavior (places OpenClaw base into <thread_policy> when authored).
+  const otherParams = { ...stdParams, agentId: "other" };
+  assert.equal(owner.resolveCodexOpenClawBaseInstructions(otherParams, authoredOpts), "UPSTREAM STOCK OPENCLAW BASE");
+  const otherPlaced = owner.placeCodexBaseInstructions(otherParams, authoredOpts, "DEV", { baseInstructions: "" });
+  assert.equal("baseInstructions" in otherPlaced, false);
+  assert.equal(otherPlaced.developerInstructions, "<thread_policy>\nUPSTREAM STOCK OPENCLAW BASE\n\nDEV\n</thread_policy>");
+
+  // Hash-change fail-closed guard covers the new 2026.11.12 functions.
+  for (const name of ["resolveCodexOpenClawBaseInstructions", "placeCodexBaseInstructions"]) {
+    const mutated = bpSources.map(s => s.replace(`function ${name}(`, `function ${name}(/* changed */`));
+    assert.throws(() => patchAdapterSources(mutated, agentDir, "main"), /Unsupported Codex context assembly/);
+  }
+
+  // Full install & restore lifecycle on a 2026.11.12 package layout.
+  const root = await mkdtemp(join(await realpath(tmpdir()), "adapter-2026-11-12-"));
+  t.after(() => rm(root, { recursive: true }));
+  const pkgDir = join(root, "codex");
+  const installAgentDir = join(root, "agent");
+  await mkdir(join(installAgentDir, "codex-home"), { recursive: true });
+  await mkdir(join(pkgDir, "dist", ".setup"), { recursive: true });
+  await writeFile(join(pkgDir, "package.json"), JSON.stringify({ name: "@openclaw/codex", version: "2026.11.12" }));
+  for (const [i, name] of bpNames.entries()) await writeFile(join(pkgDir, "dist", ".setup", name), bpSources[i]);
+  const plan = await prepareAdapter(installAgentDir, "main", pkgDir);
+  await installAdapter(installAgentDir, plan);
+  assert.equal((await adapterStatus(installAgentDir)).installed, true);
+  assert.equal((await installAdapter(installAgentDir, await prepareAdapter(installAgentDir, "main", undefined))).adapterChanged, false);
+  await restoreAdapter(installAgentDir);
+  assert.deepEqual(await Promise.all(bpNames.map(name => readFile(join(pkgDir, "dist", ".setup", name), "utf8"))), bpSources);
+});
