@@ -254,7 +254,9 @@ test("managed request assembly removes only reviewed additions and preserves per
   const quoted = '```json\n{"body":"' + active + '"}\n```';
   assert.equal(runtime.normalizeOpenClawAdditions(quoted), quoted);
   const renderer = { schema: "openclaw.delivery_format.v1", channel: "slack", response_format: { rules: [
+    "Write replies in standard Markdown; OpenClaw converts them to Slack mrkdwn.",
     "Bold uses **double asterisks**; *single asterisks* or _underscores_ produce italics.",
+    "Links use [label](url). Keep Slack mentions as <@USER_ID>.",
     "Use presentation table blocks for tabular data; Markdown pipe tables are not auto-promoted.",
     "Only raw Block Kit or presentation text fields use Slack mrkdwn directly: *bold*, _italic_, ~strike~, and <url|label> links. Avoid Markdown headings or pipe tables in those fields.",
     "CUSTOM RENDERER RULE",
@@ -263,6 +265,8 @@ test("managed request assembly removes only reviewed additions and preserves per
   const rendered = runtime.normalizeOpenClawAdditions(renderContext);
   const retained = JSON.parse(rendered.split("```json\n")[1].split("\n```")[0]);
   assert.deepEqual(retained.response_format.rules, renderer.response_format.rules.slice(1));
+  assert.ok(retained.response_format.rules.includes("Bold uses **double asterisks**; *single asterisks* or _underscores_ produce italics."));
+  assert.ok(retained.response_format.rules.includes("Links use [label](url). Keep Slack mentions as <@USER_ID>."));
   const unfamiliarExec = steadyExec + "\nUNREVIEWED EXEC CONTEXT";
   assert.equal(runtime.normalizeOpenClawAdditions(unfamiliarExec), unfamiliarExec);
   await context.refreshCodexThreadPolicy({ unblockManaged: true, developerInstructions: "" });

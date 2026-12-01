@@ -28,8 +28,6 @@ const REPLACEMENTS = new Map([
 ]);
 const BASIC_SLACK_RULES = new Set([
   "Write replies in standard Markdown; OpenClaw converts them to Slack mrkdwn.",
-  "Bold uses **double asterisks**; *single asterisks* or _underscores_ produce italics.",
-  "Links use [label](url). Keep Slack mentions as <@USER_ID>.",
 ]);
 for (const [destination, attachments] of [["this channel", "channel/thread"], ["this group chat", "group/topic"], ["this conversation", "conversation"]]) {
   REPLACEMENTS.set(`Normal final replies are private and are not automatically sent to ${destination}. To post visible output here, use the message tool with action=send; the target defaults to ${destination}.`, `Final replies: private; visible output uses message, default destination ${destination}.`);
