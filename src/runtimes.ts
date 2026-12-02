@@ -54,6 +54,14 @@ export function configuredModelRefs(config: OpenClawConfig, agentId: string) {
   return [...refs];
 }
 
+function normalizeRuntimeId(id: unknown): string | null {
+  if (typeof id !== "string") return null;
+  const trimmed = id.trim().toLowerCase();
+  if (!trimmed) return null;
+  // OpenClaw aliases "pi" to its native embedded "openclaw" runtime.
+  return trimmed === "pi" ? "openclaw" : trimmed;
+}
+
 /**
  * Explicit-sync detection only. This reads authored policy; it does not establish runtime
  * availability. Each turn's actual execution path stays authoritative at the patched seams.
@@ -67,9 +75,38 @@ export function detectConfiguredRuntimes(config: OpenClawConfig, agentId: string
     if (provider?.toLowerCase() === "claude-cli") return { ref, runtime: "claude-cli" };
     let id: unknown;
     try { id = resolve?.({ config, agentId, ...provider ? { provider } : {}, modelId })?.policy?.id; } catch { id = undefined; }
-    return { ref, runtime: typeof id === "string" && id.trim() ? id.trim().toLowerCase() : null };
+    return { ref, runtime: normalizeRuntimeId(id) };
   });
   const runtimes = new Set<ManagedRuntime>();
-  for (const { runtime } of detections) if (runtime === "codex" || runtime === "claude-cli") runtimes.add(runtime);
+  for (const { runtime } of detections) if (runtime === "codex" || runtime === "claude-cli" || runtime === "openclaw") runtimes.add(runtime);
   return { runtimes, detections, resolver: resolve ? "openclaw" as const : "unavailable" as const };
+}
+
+const NON_OPENCLAW_PROVIDERS = new Set(["claude-cli", "codex", "openai-codex", "codex-cli"]);
+
+/**
+ * Returns true ONLY when OpenClaw's policy resolver explicitly resolves the active turn's
+ * provider/model to the native embedded OpenClaw runtime ("openclaw", or its "pi" alias).
+ * Fails closed when the resolver is unavailable, throws, or returns no explicit policy
+ * (preventing double-injection on implicit-Codex turns and plugin-registered CLI backends).
+ */
+export function isOpenClawEmbeddedTurn(
+  config: OpenClawConfig,
+  agentId: string,
+  provider: unknown,
+  modelId: unknown,
+  resolve: PolicyResolver | undefined,
+): boolean {
+  if (!resolve || typeof provider !== "string") return false;
+  const rawProvider = provider.trim();
+  const normalizedProvider = rawProvider.toLowerCase();
+  if (!normalizedProvider || NON_OPENCLAW_PROVIDERS.has(normalizedProvider)) return false;
+  const normalizedModel = typeof modelId === "string" && modelId.trim() ? modelId.trim() : undefined;
+  let id: unknown;
+  try {
+    id = resolve({ config, agentId, provider: rawProvider, ...normalizedModel ? { modelId: normalizedModel } : {} })?.policy?.id;
+  } catch {
+    return false;
+  }
+  return normalizeRuntimeId(id) === "openclaw";
 }

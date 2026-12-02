@@ -5,9 +5,9 @@ import { agentCodexHome, assertDedicatedCodexHome } from "./codex-home.js";
 import type { CodexModelFamily } from "./model-family.js";
 import { readPromptPointer, setPromptPointer } from "./toml.js";
 
-export const RUNTIMES = ["codex", "claude-cli"] as const;
+export const RUNTIMES = ["codex", "claude-cli", "openclaw"] as const;
 export type ManagedRuntime = typeof RUNTIMES[number];
-/** previousPointer is Codex's original model_instructions_file; unused by Claude-only enrollment. */
+/** previousPointer is Codex's original model_instructions_file; unused by non-Codex enrollment. */
 export type Enrollment = { active: boolean; previousPointer: string | null; runtimes: ManagedRuntime[]; codexHome?: string };
 /** A fetched fleet policy and its provenance. Metadata (never `text`) is safe to report. */
 export type PolicyReceipt = { url: string; revision: string; checkedAt: number };
@@ -17,13 +17,14 @@ export type ClaudePolicy = StoredPolicy;
  * `policy` stays "" (0.3 runtimes require the field; they read only `schema`, `policy` and
  * `promptSha256`). The primary Codex policy is the prompt-file prefix, with `basePromptLength`
  * and `remotePrompt` describing it. Both Codex model-family policies (`codexDefaultPolicy`,
- * `codexGpt62Policy`) and Claude's policy live in the bundle so each turn picks the right
- * artifact for its active model without re-syncing.
+ * `codexGpt62Policy`), Claude CLI's policy (`claudePolicy`), and the OpenClaw embedded harness
+ * policy (`openclawPolicy`) live in the bundle so each turn picks the right artifact for its
+ * active runtime/model without re-syncing.
  */
 export type FrozenBundle = { schema: 1; policy: string; basePromptLength?: number;
   remotePrompt?: { url: string; revision: string; checkedAt?: number };
   codexDefaultPolicy?: StoredPolicy; codexGpt62Policy?: StoredPolicy; codexPrimaryFamily?: CodexModelFamily;
-  claudePolicy?: ClaudePolicy; agentContext?: string };
+  claudePolicy?: ClaudePolicy; openclawPolicy?: StoredPolicy; agentContext?: string };
 /** First heading of the agent context, the boundary after the shared policy prefix. */
 export const MEMORY_REFERENCE_HEADER = "\n\n## Memory reference\n";
 /**
@@ -51,6 +52,11 @@ export function parseStoredPolicy(value: unknown, label = "Stored policy"): Stor
 /** Strict shape check for a stored Claude policy; throws on anything else. */
 export function parseClaudePolicy(value: unknown): ClaudePolicy {
   return parseStoredPolicy(value, "Claude policy");
+}
+
+/** Strict shape check for a stored OpenClaw embedded-harness policy; throws on anything else. */
+export function parseOpenClawPolicy(value: unknown): StoredPolicy {
+  return parseStoredPolicy(value, "OpenClaw policy");
 }
 export type PromptTarget = { agentDir: string; prompt: string; bundle?: FrozenBundle; codexHome?: string };
 
@@ -91,41 +97,76 @@ export function parseEnrollment(source: string | null): Enrollment | null {
   if (source === null) return null;
   let value: unknown;
   try { value = JSON.parse(source); } catch { throw new Error("Invalid prompt enrollment state"); }
-  if (!value || typeof value !== "object" || !("schema" in value) || (value.schema !== 1 && value.schema !== 2 && value.schema !== 3) ||
+  if (!value || typeof value !== "object" || !("schema" in value) ||
+      (value.schema !== 1 && value.schema !== 2 && value.schema !== 3 && value.schema !== 4) ||
       !("active" in value) || typeof value.active !== "boolean" || !("previousPointer" in value) ||
       (value.previousPointer !== null && typeof value.previousPointer !== "string")) {
     throw new Error("Invalid prompt enrollment state");
   }
-  // Schema 1 without runtimes is the pre-0.4 Codex enrollment.
-  if (value.schema === 1 && !("runtimes" in value) && !("codexHome" in value)) return { active: value.active, previousPointer: value.previousPointer, runtimes: ["codex"] };
+  const openclaw: unknown = "openclaw" in value ? value.openclaw : undefined;
+  if (openclaw !== undefined && typeof openclaw !== "boolean") throw new Error("Invalid prompt enrollment state");
+  // Schema 4 is an active OpenClaw-only enrollment (unreadable by <=0.7.x so older plugins refuse it).
+  if (value.schema === 4) {
+    if (openclaw !== true || "runtimes" in value || "codexHome" in value) throw new Error("Invalid prompt enrollment state");
+    return { active: value.active, previousPointer: value.previousPointer, runtimes: ["openclaw"] };
+  }
+  // Schema 1 without runtimes/codexHome: pre-0.4 Codex-only, or (when paused + openclaw:true) restored OpenClaw-only.
+  if (value.schema === 1 && !("runtimes" in value) && !("codexHome" in value)) {
+    if (openclaw === true) {
+      if (value.active) throw new Error("Invalid prompt enrollment state");
+      return { active: false, previousPointer: value.previousPointer, runtimes: ["openclaw"] };
+    }
+    return { active: value.active, previousPointer: value.previousPointer, runtimes: ["codex"] };
+  }
   const runtimes: unknown = "runtimes" in value ? value.runtimes : undefined;
   if (!Array.isArray(runtimes) || !runtimes.length || new Set(runtimes).size !== runtimes.length ||
-      runtimes.some(runtime => !RUNTIMES.includes(runtime))) throw new Error("Invalid prompt enrollment state");
+      runtimes.some(runtime => runtime !== "codex" && runtime !== "claude-cli")) throw new Error("Invalid prompt enrollment state");
   const codexHome = "codexHome" in value ? value.codexHome : undefined;
   if (value.schema === 3 ? typeof codexHome !== "string" || !isAbsolute(codexHome) || resolve(codexHome) !== codexHome || !runtimes.includes("codex") : codexHome !== undefined) {
     throw new Error("Invalid prompt enrollment Codex home");
   }
-  return { active: value.active, previousPointer: value.previousPointer, runtimes: sortRuntimes(runtimes), ...typeof codexHome === "string" ? { codexHome } : {} };
+  const merged: ManagedRuntime[] = [...runtimes, ...openclaw === true ? ["openclaw" as const] : []];
+  return { active: value.active, previousPointer: value.previousPointer, runtimes: sortRuntimes(merged), ...typeof codexHome === "string" ? { codexHome } : {} };
 }
 
 function sortRuntimes(runtimes: readonly ManagedRuntime[]) { return RUNTIMES.filter(runtime => runtimes.includes(runtime)); }
 
 /**
- * Schema 1 is the format 0.3.x reads (it checks only schema, active and previousPointer).
- * Every state 0.3.x can safely act on uses it: Codex enrollments (with Claude too, 0.3.x keeps
- * managing Codex and registers no Claude prompt hook, so Claude falls back upstream) and paused ones.
- * Active Claude-only enrollment is schema 2, which 0.3.x refuses rather than mismanaging it.
- * Codex-only enrollment omits runtimes: exactly the 0.3.x shape.
+ * Schema 1 is the format 0.3.x–0.7.x read. OpenClaw enrollment is stored in a separate top-level
+ * `openclaw: true` field rather than inside `runtimes` so 0.4–0.7.x parsers (including an already-loaded
+ * pre-0.8 Codex bridge during live upgrades, and rollbacks after restore) never reject the state:
+ * - Codex-only: schema 1 without `runtimes` (exact 0.3.x shape).
+ * - Codex + OpenClaw (and/or Claude CLI): schema 1 (or 3 for user-scoped Codex) with legacy `runtimes`
+ *   plus `openclaw: true`; 0.3–0.7.x continue managing Codex cleanly.
+ * - Active Claude-only / Claude+OpenClaw: schema 2 with `runtimes: ["claude-cli"]` (+ `openclaw: true`).
+ * - Active OpenClaw-only: schema 4 with `openclaw: true`, which <=0.7.x refuse rather than mismanaging;
+ *   when paused (`active: false`), serialized as schema 1 + `openclaw: true` so rollback reads it cleanly.
  */
 export function serializeEnrollment(enrollment: Enrollment) {
   const runtimes = sortRuntimes(enrollment.runtimes);
-  const codexOnly = runtimes.length === 1 && runtimes[0] === "codex";
-  const value = { schema: enrollment.codexHome ? 3 : enrollment.active && !runtimes.includes("codex") ? 2 : 1, active: enrollment.active,
-    previousPointer: enrollment.previousPointer, ...codexOnly && !enrollment.codexHome ? {} : { runtimes }, ...enrollment.codexHome ? { codexHome: enrollment.codexHome } : {} };
+  const hasOpenClaw = runtimes.includes("openclaw");
+  const legacyRuntimes = runtimes.filter((runtime): runtime is "codex" | "claude-cli" => runtime !== "openclaw");
+  const codexOnly = legacyRuntimes.length === 1 && legacyRuntimes[0] === "codex" && !hasOpenClaw;
+  const openclawOnly = legacyRuntimes.length === 0 && hasOpenClaw;
+  const schema = enrollment.codexHome
+    ? 3
+    : openclawOnly
+      ? (enrollment.active ? 4 : 1)
+      : enrollment.active && !legacyRuntimes.includes("codex")
+        ? 2
+        : 1;
+  const value = {
+    schema,
+    active: enrollment.active,
+    previousPointer: enrollment.previousPointer,
+    ...(codexOnly && !enrollment.codexHome) || openclawOnly ? {} : { runtimes: legacyRuntimes },
+    ...hasOpenClaw ? { openclaw: true } : {},
+    ...enrollment.codexHome ? { codexHome: enrollment.codexHome } : {},
+  };
   return `${JSON.stringify(value, null, 2)}\n`;
 }
 
-async function snapshot(target: PromptTarget, mode?: "sync" | "skip-config") {
+async function snapshot(target: PromptTarget, mode?: "sync" | "skip-config", includeCodexConfig = true) {
   const local = paths(target.agentDir);
   await assertDirectoryChain(local.home);
   const state = await readOptional(local.state);
@@ -136,8 +177,9 @@ async function snapshot(target: PromptTarget, mode?: "sync" | "skip-config") {
   const codexHome = mode === "sync" ? target.codexHome : enrollment?.codexHome;
   if (codexHome && mode !== "skip-config") assertDedicatedCodexHome(codexHome, target.agentDir);
   const files = { ...local, config: join(codexHome ?? local.home, "config.toml") };
-  const [config, prompt] = await Promise.all([mode === "skip-config" ? null : readOptional(files.config), readOptional(files.prompt)]);
-  // Claude-only enrollment never parses or edits Codex configuration.
+  const readCodexConfig = mode !== "skip-config" && (enrollment ? enrollment.runtimes.includes("codex") || (mode === "sync" && includeCodexConfig) : includeCodexConfig);
+  const [config, prompt] = await Promise.all([readCodexConfig ? readOptional(files.config) : null, readOptional(files.prompt)]);
+  // Non-Codex enrollment never parses or edits Codex configuration.
   const pointer = () => readPromptPointer(config ?? "");
   return { files, config, prompt, state, pointer, enrollment };
 }
@@ -206,18 +248,23 @@ export async function withLock<T>(target: PromptTarget, operation: () => Promise
 export const ACTIVATION: Record<ManagedRuntime, string> = {
   codex: "Restart the managed app-server and use a new Codex session; existing threads may retain old instructions.",
   "claude-cli": "No restart is needed once the Gateway has loaded this plugin version: the plugin builds the Claude CLI prompt on every turn, so the target agent's next Claude turn uses it. A plugin install or update needs a Gateway restart to load the plugin. The new prompt starts a new Claude CLI process that may resume the existing conversation, whose earlier history is not cleaned.",
+  openclaw: "No restart is needed once the Gateway has loaded this plugin version: the plugin prepends the OpenClaw fleet prompt on every turn, so the target agent's next OpenClaw-harness turn uses it. A plugin install or update needs a Gateway restart to load the plugin.",
 };
 
-export async function syncPrompt(target: PromptTarget, options: { adopt?: boolean; automatic?: boolean; runtimes?: readonly ManagedRuntime[] } = {}) {
+export async function syncPrompt(target: PromptTarget, options: { adopt?: boolean; automatic?: boolean; runtimes?: readonly ManagedRuntime[]; expectedRuntimes?: readonly ManagedRuntime[] } = {}) {
   if (!target.prompt.trim()) throw new Error("Refusing an empty base prompt");
   const requested = sortRuntimes(options.runtimes ?? ["codex"]);
   if (!requested.length) throw new Error("Select at least one managed runtime");
+  const requestedCodex = requested.includes("codex");
   // Reject invalid state before creating even the lock directory.
-  await snapshot(target, "sync");
+  await snapshot(target, "sync", requestedCodex);
   return withLock(target, async () => {
-    const s = await snapshot(target, "sync");
+    const s = await snapshot(target, "sync", requestedCodex);
     if (s.enrollment?.active === false && options.automatic) return { changed: false, restored: true };
     const current = s.enrollment?.active ? s.enrollment : null;
+    if (options.expectedRuntimes && sortRuntimes(current?.runtimes ?? []).join(",") !== sortRuntimes(options.expectedRuntimes).join(",")) {
+      throw new Error("Enrollment changed during sync; retry openclaw codex-prompt sync");
+    }
     // Sync adds components; removing one requires restore so its owned edits are reverted.
     const runtimes = sortRuntimes([...current?.runtimes ?? [], ...requested]);
     const codex = runtimes.includes("codex");
@@ -272,10 +319,11 @@ export type FetchedPolicy = () => Promise<{ prompt: string; source: { url: strin
  * - Codex: only the policy prefix of the prompt file is replaced (the file keeps its inode when
  *   unchanged). Everything after `basePromptLength` is kept byte-for-byte, so a snapshot from an
  *   older sync keeps its frozen skills catalog tail until the next sync rewrites the file;
- * - Claude: only `claudePolicy` in the bundle is replaced; the prompt file is not touched for it.
+ * - Claude CLI / OpenClaw: only `claudePolicy` / `openclawPolicy` in the bundle is replaced;
+ *   the prompt file is not touched for them.
  */
 export async function refreshSharedPrompt(agentDir: string,
-  fetchers: { codex?: FetchedPolicy; codexGpt62?: FetchedPolicy; claude?: FetchedPolicy },
+  fetchers: { codex?: FetchedPolicy; codexGpt62?: FetchedPolicy; claude?: FetchedPolicy; openclaw?: FetchedPolicy },
   now = Date.now(), options: { primaryFamily?: CodexModelFamily } = {}) {
   const target = { agentDir, prompt: "" };
   return withLock(target, async () => {
@@ -283,6 +331,7 @@ export async function refreshSharedPrompt(agentDir: string,
     if (!s.enrollment?.active) return { changed: false, skipped: true };
     const codex = s.enrollment.runtimes.includes("codex");
     const claude = s.enrollment.runtimes.includes("claude-cli");
+    const openclaw = s.enrollment.runtimes.includes("openclaw");
     if ((codex && s.pointer() !== s.files.prompt) || s.prompt === null) throw new Error("Managed prompt pointer missing or changed; refusing refresh");
     const previousBundle = await readOptional(s.files.bundle);
     const bundle: unknown = JSON.parse(previousBundle ?? "null");
@@ -294,6 +343,10 @@ export async function refreshSharedPrompt(agentDir: string,
     if (claude) {
       try { previousClaude = parseClaudePolicy(bundle.claudePolicy); } catch { throw new Error("Valid enrolled remote snapshot required; run codex-prompt sync"); }
       if (typeof bundle.agentContext !== "string" || !bundle.agentContext.trim()) throw new Error("Valid enrolled remote snapshot required; run codex-prompt sync");
+    }
+    let previousOpenClaw: StoredPolicy | undefined;
+    if (openclaw) {
+      try { previousOpenClaw = parseOpenClawPolicy(bundle.openclawPolicy); } catch { throw new Error("Valid enrolled remote snapshot required; run codex-prompt sync"); }
     }
     let previousCodexDefault: StoredPolicy | undefined;
     if (codex && "codexDefaultPolicy" in bundle && bundle.codexDefaultPolicy !== undefined) {
@@ -311,16 +364,17 @@ export async function refreshSharedPrompt(agentDir: string,
     if (codex && !isCodexPolicyBoundary(s.prompt, boundary)) {
       throw new Error("Frozen context boundary is ambiguous; run codex-prompt sync");
     }
-    const [codexRemote, codexGpt62Remote, claudeRemote] = await Promise.all([
+    const [codexRemote, codexGpt62Remote, claudeRemote, openclawRemote] = await Promise.all([
       codex ? fetchers.codex?.() : undefined,
       codex ? fetchers.codexGpt62?.() : undefined,
       claude ? fetchers.claude?.() : undefined,
+      openclaw ? fetchers.openclaw?.() : undefined,
     ]);
-    if ((codex && !codexRemote) || (claude && !claudeRemote)) throw new Error("Invalid shared prompt revision");
-    for (const remote of [codexRemote, codexGpt62Remote, claudeRemote]) {
+    if ((codex && !codexRemote) || (claude && !claudeRemote) || (openclaw && !openclawRemote)) throw new Error("Invalid shared prompt revision");
+    for (const remote of [codexRemote, codexGpt62Remote, claudeRemote, openclawRemote]) {
       if (remote && (!remote.prompt.trim() || remote.source.revision !== sha256(remote.prompt))) throw new Error("Invalid shared prompt revision");
     }
-    if (await readOptional(s.files.config) !== s.config || await readOptional(s.files.state) !== s.state) throw new Error("Enrollment or configuration changed during refresh");
+    if ((codex && await readOptional(s.files.config) !== s.config) || await readOptional(s.files.state) !== s.state) throw new Error("Enrollment or configuration changed during refresh");
     const primaryFamily: CodexModelFamily = options.primaryFamily ?? (bundle.codexPrimaryFamily === "gpt-6.2" ? "gpt-6.2" : "default");
     const fileRemote = codexRemote ? (primaryFamily === "gpt-6.2" && codexGpt62Remote ? codexGpt62Remote : codexRemote) : undefined;
     const prompt = fileRemote ? fileRemote.prompt.trim() + s.prompt.slice(boundary as number) : s.prompt;
@@ -330,10 +384,12 @@ export async function refreshSharedPrompt(agentDir: string,
       revision: codexGpt62Remote.source.revision, checkedAt: now } : undefined;
     const claudePolicy: ClaudePolicy | undefined = claudeRemote ? { text: claudeRemote.prompt.trim(), url: claudeRemote.source.url,
       revision: claudeRemote.source.revision, checkedAt: now } : undefined;
+    const openclawPolicy: StoredPolicy | undefined = openclawRemote ? { text: openclawRemote.prompt.trim(), url: openclawRemote.source.url,
+      revision: openclawRemote.source.revision, checkedAt: now } : undefined;
     const nextBundle = `${JSON.stringify({ ...bundle,
       ...fileRemote ? { basePromptLength: fileRemote.prompt.trim().length, remotePrompt: { ...fileRemote.source, checkedAt: now } } : {},
       ...codexDefaultPolicy && codexGpt62Policy ? { codexDefaultPolicy, codexGpt62Policy, codexPrimaryFamily: primaryFamily } : {},
-      ...claudePolicy ? { claudePolicy } : {}, promptSha256: sha256(prompt) }, null, 2)}\n`;
+      ...claudePolicy ? { claudePolicy } : {}, ...openclawPolicy ? { openclawPolicy } : {}, promptSha256: sha256(prompt) }, null, 2)}\n`;
     const changed = await replaceFile(s.files.prompt, s.prompt, prompt);
     try { await replaceFile(s.files.bundle, previousBundle, nextBundle); }
     catch (error) {
@@ -345,11 +401,13 @@ export async function refreshSharedPrompt(agentDir: string,
     const codexGpt62Changed = codexGpt62Policy !== undefined && (previousCodexGpt62 === undefined || codexGpt62Policy.text !== previousCodexGpt62.text);
     const codexChanged = changed || codexDefaultChanged || codexGpt62Changed;
     const claudeChanged = claudePolicy !== undefined && claudePolicy.text !== previousClaude?.text;
+    const openclawChanged = openclawPolicy !== undefined && openclawPolicy.text !== previousOpenClaw?.text;
     // Codex's reviewed bridge resends the base file as each thread's base instructions, so a change
-    // re-syncs existing threads on their next turn; Claude's prompt hook reads the policy every turn.
-    return { changed: codexChanged || claudeChanged, checkedAt: now,
+    // re-syncs existing threads on their next turn; Claude/OpenClaw prompt hooks read the policy every turn.
+    return { changed: codexChanged || claudeChanged || openclawChanged, checkedAt: now,
       ...fileRemote ? { revision: fileRemote.source.revision, nextCodexTurn: codexChanged } : {},
       ...codexGpt62Remote ? { codexGpt62Revision: codexGpt62Remote.source.revision } : {},
-      ...claudeRemote ? { claudeRevision: claudeRemote.source.revision, nextClaudeProcess: claudeChanged } : {} };
+      ...claudeRemote ? { claudeRevision: claudeRemote.source.revision, nextClaudeProcess: claudeChanged } : {},
+      ...openclawRemote ? { openclawRevision: openclawRemote.source.revision, nextOpenClawTurn: openclawChanged } : {} };
   });
 }

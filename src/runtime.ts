@@ -2,7 +2,7 @@ import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import { readPromptPointer } from "./toml.js";
-import { isCodexPolicyBoundary, parseClaudePolicy, parseEnrollment, parseStoredPolicy } from "./manager.js";
+import { isCodexPolicyBoundary, parseClaudePolicy, parseEnrollment, parseOpenClawPolicy, parseStoredPolicy } from "./manager.js";
 import { assertDedicatedCodexHome, configuredCodexHome } from "./codex-home.js";
 import { managedTargetAgent } from "./managed-target.js";
 import { classifyCodexModel, configuredCodexModelFamily, type CodexModelFamily } from "./model-family.js";
@@ -126,4 +126,19 @@ export function readClaudeManagedContext(agentDir: string): ClaudeManagedContext
   const agentContext = "agentContext" in bundle ? bundle.agentContext : undefined;
   if (typeof agentContext !== "string" || !agentContext.trim()) throw new Error("Claude policy missing or invalid; run codex-prompt sync");
   return { policy: claudePolicy.text.trim(), agentContext: agentContext.trim() };
+}
+
+/**
+ * The verified OpenClaw embedded-harness fleet policy read from the bundle for before_prompt_build.
+ * Null unless this agent has an active enrollment that includes "openclaw" (never enrolled, paused
+ * by restore, or enrolled only for other runtimes). Throws when that enrolled state is invalid or
+ * tampered: the bundle is the trust root and readVerifiedSnapshot checks the prompt file against
+ * its promptSha256.
+ */
+export function readOpenClawManagedPolicy(agentDir: string): string | null {
+  const home = join(agentDir, "codex-home");
+  const state = readEnrollment(home);
+  if (!state?.active || !state.runtimes.includes("openclaw")) return null;
+  const { bundle } = readVerifiedSnapshot(home);
+  return parseOpenClawPolicy("openclawPolicy" in bundle ? bundle.openclawPolicy : undefined).text.trim();
 }

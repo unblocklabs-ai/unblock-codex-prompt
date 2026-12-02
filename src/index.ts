@@ -7,10 +7,10 @@ import { applyClaudeRestore, claudeAdapterStatus, planClaudeRestore } from "./cl
 import { bootstrapMaxChars, buildClaudeSystemPrompt, bootstrapTotalMaxChars, includeBootstrap } from "./claude-prompt.js";
 import { fetchAndCompile } from "./compiler.js";
 import { managedTargetAgent } from "./managed-target.js";
-import { readClaudeManagedContext, readFrozenPolicy } from "./runtime.js";
-import { detectConfiguredRuntimes, runtimePolicyResolver } from "./runtimes.js";
+import { readClaudeManagedContext, readFrozenPolicy, readOpenClawManagedPolicy } from "./runtime.js";
+import { detectConfiguredRuntimes, isOpenClawEmbeddedTurn, runtimePolicyResolver } from "./runtimes.js";
 import { policyFetchers } from "./remote.js";
-import { parseClaudePolicy, parseStoredPolicy, readOptional } from "./manager.js";
+import { parseClaudePolicy, parseOpenClawPolicy, parseStoredPolicy, readOptional } from "./manager.js";
 import { configuredCodexModelFamily } from "./model-family.js";
 import { isAbsolute, join } from "node:path";
 import { CATALOG_REFRESH_MS, catalogStatus, refreshCatalog, restoreCatalog, startCatalogRefresh } from "./catalog.js";
@@ -25,6 +25,12 @@ const codexEnrolled = (enrollment: Enrollment | null) => enrollment?.runtimes.in
 function claudePolicyReceipt(bundle: unknown) {
   if (!bundle || typeof bundle !== "object" || !("claudePolicy" in bundle)) return null;
   try { const { url, revision, checkedAt } = parseClaudePolicy(bundle.claudePolicy); return { url, revision, checkedAt }; }
+  catch { return null; }
+}
+
+function openclawPolicyReceipt(bundle: unknown) {
+  if (!bundle || typeof bundle !== "object" || !("openclawPolicy" in bundle)) return null;
+  try { const { url, revision, checkedAt } = parseOpenClawPolicy(bundle.openclawPolicy); return { url, revision, checkedAt }; }
   catch { return null; }
 }
 
@@ -95,10 +101,10 @@ function promptHookProblem(config: OpenClawConfig | undefined) {
   const raw: unknown = (config?.plugins?.entries?.[PLUGIN_ID] as Record<string, unknown> | undefined)?.hooks;
   const hooks = raw && typeof raw === "object" ? raw as Record<string, unknown> : {};
   if (hooks.allowPromptInjection === false) {
-    return `plugins.entries.${PLUGIN_ID}.hooks.allowPromptInjection is false, which blocks the before_prompt_build hook that replaces the Claude CLI prompt; remove it or set it to true`;
+    return `plugins.entries.${PLUGIN_ID}.hooks.allowPromptInjection is false, which blocks the before_prompt_build hook; remove it or set it to true`;
   }
   if (hooks.allowConversationAccess !== true) {
-    return `OpenClaw registers the before_prompt_build hook that replaces the Claude CLI prompt only with plugins.entries.${PLUGIN_ID}.hooks.allowConversationAccess: true`;
+    return `OpenClaw registers the before_prompt_build hook only with plugins.entries.${PLUGIN_ID}.hooks.allowConversationAccess: true`;
   }
   return undefined;
 }
@@ -128,24 +134,34 @@ async function status(config: OpenClawConfig) {
     const hookProblem = promptHookProblem(config);
     claude = { ready: managed && !hookProblem && !legacyClaudeCore.leftover, promptHook: hookProblem ?? "granted", error: claudeError };
   }
-  const ready = disk.enrolled && runtimes.length > 0 && (!runtimes.includes("codex") || codexReady) && (!claude || claude.ready);
+  let openclaw;
+  if (runtimes.includes("openclaw")) {
+    let managed = false;
+    let openclawError: string | undefined;
+    try { managed = disk.enrolled && readOpenClawManagedPolicy(target.agentDir) !== null; } catch (cause) { openclawError = errorMessage(cause); }
+    const hookProblem = promptHookProblem(config);
+    openclaw = { ready: managed && !hookProblem, promptHook: hookProblem ?? "granted", error: openclawError };
+  }
+  const ready = disk.enrolled && runtimes.length > 0 && (!runtimes.includes("codex") || codexReady) && (!claude || claude.ready) && (!openclaw || openclaw.ready);
   // Status inspects installed instructions without fetching or rebuilding them.
   const bundle = await readOptional(join(target.agentDir, "codex-home", ".unblock-codex-prompt-bundle.json"));
-  const receipt: unknown = bundle ? JSON.parse(bundle) : null;
+  let receipt: unknown = null;
+  if (bundle) try { receipt = JSON.parse(bundle); } catch { receipt = null; }
   const remotePrompt = receipt && typeof receipt === "object" && "remotePrompt" in receipt ? receipt.remotePrompt : null;
   const codexPolicies = runtimes.includes("codex") ? codexPoliciesReceipt(receipt) : null;
   const claudePolicy = runtimes.includes("claude-cli") ? claudePolicyReceipt(receipt) : null;
+  const openclawPolicy = runtimes.includes("openclaw") ? openclawPolicyReceipt(receipt) : null;
   const configuredCodexFamily = runtimes.includes("codex") ? configuredCodexModelFamily(config, target.settings.agentId) : undefined;
-  return { ...disk, frozen: true, ready, adapter, error, ...codexConfigError ? { codexConfigError } : {}, ...claude ? { claude } : {},
+  return { ...disk, frozen: true, ready, adapter, error, ...codexConfigError ? { codexConfigError } : {}, ...claude ? { claude } : {}, ...openclaw ? { openclaw } : {},
     ...legacyClaudeCore.state !== "absent" ? { legacyClaudeCore } : {}, configuredPromptUrl: target.settings.promptUrl,
     ...configuredCodexFamily ? { configuredCodexFamily } : {}, remotePrompt,
-    ...codexPolicies ? { codexPolicies } : {}, ...runtimes.includes("claude-cli") ? { claudePolicy } : {} };
+    ...codexPolicies ? { codexPolicies } : {}, ...runtimes.includes("claude-cli") ? { claudePolicy } : {}, ...runtimes.includes("openclaw") ? { openclawPolicy } : {} };
 }
 
 export default definePluginEntry({
   id: PLUGIN_ID,
   name: "Unblock Codex Prompt",
-  description: "Explicitly compile a frozen fleet prompt with a guarded Codex bridge and a Claude CLI prompt hook.",
+  description: "Explicitly compile a frozen fleet prompt with a guarded Codex bridge and Claude CLI / OpenClaw prompt hooks.",
   register(api) {
     let stopCatalogRefresh: (() => Promise<void>) | undefined;
     // Registration/import stays read-only, including plugin inspection and CLI discovery.
@@ -177,6 +193,13 @@ export default definePluginEntry({
             ctx.logger.error(`${PLUGIN_ID}: Claude CLI managed state is invalid (${result.claude.error}); the target agent's Claude runs use OpenClaw's prompt until openclaw codex-prompt sync`);
           }
         }
+        if (result.enrolled && result.openclaw && !result.openclaw.ready) {
+          if (result.openclaw.promptHook !== "granted") {
+            ctx.logger.error(`${PLUGIN_ID}: the OpenClaw prompt hook is not registered (${result.openclaw.promptHook}); the target agent's OpenClaw runs use OpenClaw's prompt without fleet policy. Restore the grant, or run openclaw codex-prompt restore`);
+          } else if (result.openclaw.error) {
+            ctx.logger.error(`${PLUGIN_ID}: OpenClaw managed state is invalid (${result.openclaw.error}); the target agent's OpenClaw runs use OpenClaw's prompt without fleet policy until openclaw codex-prompt sync`);
+          }
+        }
         if (result.enrolled && !result.codexConfigError) {
           const catalog = codex ? await catalogStatus(target.agentDir) : undefined;
           // The oldest check among the enrolled runtimes' policies decides when the next refresh is due.
@@ -185,9 +208,11 @@ export default definePluginEntry({
           const codexDefaultChecked = result.codexPolicies?.default?.checkedAt ?? codexChecked;
           const codexGpt62Checked = result.codexPolicies?.["gpt-6.2"]?.checkedAt ?? codexChecked;
           const claudeChecked = result.claudePolicy?.checkedAt ?? 0;
+          const openclawChecked = result.openclawPolicy?.checkedAt ?? 0;
           const checkedAt = Math.min(...[
             codex ? Math.min(codexChecked, codexDefaultChecked, codexGpt62Checked) : Infinity,
             result.claudePolicy !== undefined ? claudeChecked : Infinity,
+            result.openclawPolicy !== undefined ? openclawChecked : Infinity,
           ]);
           const nextAt = Math.min(codex && target.settings.suppressExplicitDelegationPrompt ? catalog?.nextRefreshAt ?? 0 : Infinity,
             checkedAt ? checkedAt + CATALOG_REFRESH_MS : 0,
@@ -205,40 +230,55 @@ export default definePluginEntry({
       async stop() { await stopCatalogRefresh?.(); stopCatalogRefresh = undefined; },
     });
 
-    // Claude CLI prompt: for the target agent's claude-cli runs (subagent sessions included) the
-    // hook returns the complete system prompt, which OpenClaw uses in place of its own. It is
-    // built on every call from the verified enrollment and the live workspace files. Other agents
-    // and providers, and paused or unenrolled state, return nothing. Invalid or tampered state is
-    // logged and also returns nothing, so that run keeps OpenClaw's prompt. Prompt text is never logged.
+    // Managed prompt hook:
+    // - Claude CLI runs: returns the complete `systemPrompt` built from the verified enrollment
+    //   and live workspace files, replacing OpenClaw's prompt.
+    // - OpenClaw embedded-harness runs: returns `prependSystemContext` with the verified OpenClaw
+    //   fleet policy so OpenClaw's native dynamic sections (Code Mode schemas, Slack Delivery
+    //   Format, extraSystemPrompt, skills/whisperer) stay intact.
+    // Other agents, Codex/other external runtimes, and paused or unenrolled state return nothing.
+    // Invalid or tampered state is logged (never prompt text) and returns nothing.
     if (!promptHookProblem(api.config)) {
       const reportedSkips = new Set<string>();
+      // OpenClaw keeps the first systemPrompt in priority order (higher first) and prepends
+      // prependSystemContext in priority order: run ahead of other plugins.
+      // Never touch api.runtime during register() — cli-metadata registration forbids it.
       api.on("before_prompt_build", async (_event, ctx) => {
-        if (typeof ctx.modelProviderId !== "string" || ctx.modelProviderId.trim().toLowerCase() !== "claude-cli") return;
         const config = api.config;
         const agentId = managedTargetAgent(config);
         if (agentId === undefined || ctx.agentId !== agentId) return;
-        try {
-          const managed = readClaudeManagedContext(resolveAgentDir(config, agentId));
-          if (!managed) return;
-          const workspace = typeof ctx.workspaceDir === "string" && isAbsolute(ctx.workspaceDir) ? ctx.workspaceDir : resolveAgentWorkspaceDir(config, agentId);
-          const { systemPrompt, skipped } = await buildClaudeSystemPrompt(managed, workspace, bootstrapMaxChars(config, agentId),
-            { totalMaxChars: bootstrapTotalMaxChars(config, agentId), includeBootstrap: includeBootstrap(ctx) });
-          for (const { path, reason } of skipped) {
-            if (reportedSkips.has(`${path}\0${reason}`)) continue;
-            reportedSkips.add(`${path}\0${reason}`);
-            api.logger.warn(`${PLUGIN_ID}: ${path} is left out of the Claude CLI prompt: ${reason}`);
+        if (typeof ctx.modelProviderId === "string" && ctx.modelProviderId.trim().toLowerCase() === "claude-cli") {
+          try {
+            const managed = readClaudeManagedContext(resolveAgentDir(config, agentId));
+            if (!managed) return;
+            const workspace = typeof ctx.workspaceDir === "string" && isAbsolute(ctx.workspaceDir) ? ctx.workspaceDir : resolveAgentWorkspaceDir(config, agentId);
+            const { systemPrompt, skipped } = await buildClaudeSystemPrompt(managed, workspace, bootstrapMaxChars(config, agentId),
+              { totalMaxChars: bootstrapTotalMaxChars(config, agentId), includeBootstrap: includeBootstrap(ctx) });
+            for (const { path, reason } of skipped) {
+              if (reportedSkips.has(`${path}\0${reason}`)) continue;
+              reportedSkips.add(`${path}\0${reason}`);
+              api.logger.warn(`${PLUGIN_ID}: ${path} is left out of the Claude CLI prompt: ${reason}`);
+            }
+            return { systemPrompt };
+          } catch (error) {
+            api.logger.error(`${PLUGIN_ID}: Claude CLI run for agent ${agentId} uses OpenClaw's prompt: ${errorMessage(error)}`);
+            return;
           }
-          return { systemPrompt };
+        }
+        if (!isOpenClawEmbeddedTurn(config, agentId, ctx.modelProviderId, ctx.modelId, runtimePolicyResolver(api))) return;
+        try {
+          const policy = readOpenClawManagedPolicy(resolveAgentDir(config, agentId));
+          if (!policy) return;
+          return { prependSystemContext: policy };
         } catch (error) {
-          api.logger.error(`${PLUGIN_ID}: Claude CLI run for agent ${agentId} uses OpenClaw's prompt: ${errorMessage(error)}`);
+          api.logger.error(`${PLUGIN_ID}: OpenClaw run for agent ${agentId} uses OpenClaw's prompt without fleet policy: ${errorMessage(error)}`);
           return;
         }
-        // OpenClaw keeps the first systemPrompt in priority order (higher first): run ahead of other plugins.
       }, { priority: 1000 });
     }
 
     api.registerCli(({ program, config }) => {
-      const root = program.command("codex-prompt").description("Manage this agent's fleet prompt for Codex and Claude CLI (JSON output)");
+      const root = program.command("codex-prompt").description("Manage this agent's fleet prompt for Codex, Claude CLI, and OpenClaw (JSON output)");
       root.command("status").description("Inspect disk state without writing or claiming live adoption")
         .action(async () => {
           const target = await resolveTarget(config);
@@ -258,28 +298,33 @@ export default definePluginEntry({
         });
       root.command("refresh").description("Refresh remote prompt, enabled catalog and codex skills without rereading frozen agent context")
         .action(async () => console.log(JSON.stringify(await refresh(await resolveTarget(config)), null, 2)));
-      const sync = root.command("sync").description("Explicitly refresh the prompt snapshot, install the reviewed Codex adapter and enable the Claude CLI prompt for configured runtimes")
+      const sync = root.command("sync").description("Explicitly refresh the prompt snapshot, install the reviewed Codex adapter and enable Claude CLI / OpenClaw prompts for configured runtimes")
         .option("--adopt", "Take ownership of an existing custom prompt pointer")
-        .option("--codex-plugin-dir <path>", "Verified official Codex package directory (required on first Codex sync)");
+        .option("--codex-plugin-dir <path>", "Verified official Codex package directory (required on first Codex sync)")
+        .option("--openclaw", "Enroll OpenClaw's native embedded agent harness (prependSystemContext)");
       sync.action(async () => {
         const target = await resolveTarget(config);
-        const options = sync.opts<{ adopt?: boolean; codexPluginDir?: string }>();
+        const options = sync.opts<{ adopt?: boolean; codexPluginDir?: string; openclaw?: boolean }>();
         const enrollment = await readEnrollment(target.agentDir);
         const enrolled = enrollment?.active ? enrollment.runtimes : [];
         const detection = detectConfiguredRuntimes(config, target.settings.agentId, runtimePolicyResolver(api));
         // Configured policy and explicit flags propose components; active enrollment keeps them.
         const codex = detection.runtimes.has("codex") || options.codexPluginDir !== undefined || enrolled.includes("codex");
         const claude = detection.runtimes.has("claude-cli") || enrolled.includes("claude-cli");
+        const openclaw = detection.runtimes.has("openclaw") || options.openclaw === true || enrolled.includes("openclaw");
         // A receipt retained by restore is rollback evidence, not ownership. Bytes this plugin
         // still holds (an interrupted restore) are never re-enrolled implicitly or orphaned.
         if (!codex && await codexAdapterOwnership(target.agentDir) === "patched") {
           throw new Error("The Codex adapter is still patched but Codex is neither enrolled nor configured; run openclaw codex-prompt restore to finish removing it");
         }
-        if (!codex && !claude) {
-          throw new Error(`No managed runtime detected for agent ${target.settings.agentId} (policy resolver ${detection.resolver}); configure a claude-cli runtime or pass --codex-plugin-dir for Codex`);
+        if (!codex && !claude && !openclaw) {
+          throw new Error(`No managed runtime detected for agent ${target.settings.agentId} (policy resolver ${detection.resolver}); configure a claude-cli or openclaw runtime, pass --openclaw, or pass --codex-plugin-dir for Codex`);
         }
-        const hookProblem = claude ? promptHookProblem(config) : undefined;
-        if (hookProblem) throw new Error(`Claude CLI management needs its prompt hook: ${hookProblem}`);
+        if (openclaw && detection.resolver === "unavailable") {
+          throw new Error("OpenClaw harness management requires OpenClaw >=2026.10.6 policy resolver");
+        }
+        const hookProblem = (claude || openclaw) ? promptHookProblem(config) : undefined;
+        if (hookProblem) throw new Error(`${claude && openclaw ? "Claude CLI and OpenClaw harness" : claude ? "Claude CLI" : "OpenClaw harness"} management needs its prompt hook: ${hookProblem}`);
         // Validate every adapter before writing any prompt state.
         let codexPlan;
         let codexHome: string | undefined;
@@ -293,12 +338,12 @@ export default definePluginEntry({
         try { legacyClaude = await planClaudeRestore(target.agentDir); }
         catch (error) { throw new Error(`Cannot remove the 0.4 Claude CLI core patch: ${errorMessage(error)}`); }
         // Every enrolled runtime's policy is fetched before anything is written: Codex fetches both
-        // standard (no `runtime`) and GPT-6.2 (`runtime=codex-gpt-6.2`); Claude fetches `runtime=claude`.
-        // Claude-only never reads Codex artifacts. Skills are not compiled: both runtimes get the session catalog live.
+        // standard (no `runtime`) and GPT-6.2 (`runtime=codex-gpt-6.2`); Claude fetches `runtime=claude`;
+        // OpenClaw fetches `runtime=openclaw`. Non-Codex never reads Codex artifacts.
         const primaryFamily = configuredCodexModelFamily(config, target.settings.agentId);
-        const { compiled, remote, codexPolicies, claudePolicy } = await fetchAndCompile({ codex, claude, promptUrl: target.settings.promptUrl, workspaceDir: target.workspaceDir, primaryFamily });
-        const runtimes: ManagedRuntime[] = [...codex ? ["codex" as const] : [], ...claude ? ["claude-cli" as const] : []];
-        const result = await syncPrompt({ ...target, ...compiled, ...codexHome ? { codexHome } : {} }, { adopt: options.adopt === true, runtimes });
+        const { compiled, remote, codexPolicies, claudePolicy, openclawPolicy } = await fetchAndCompile({ codex, claude, openclaw, promptUrl: target.settings.promptUrl, workspaceDir: target.workspaceDir, primaryFamily });
+        const runtimes: ManagedRuntime[] = [...codex ? ["codex" as const] : [], ...claude ? ["claude-cli" as const] : [], ...openclaw ? ["openclaw" as const] : []];
+        const result = await syncPrompt({ ...target, ...compiled, ...codexHome ? { codexHome } : {} }, { adopt: options.adopt === true, runtimes, expectedRuntimes: enrolled });
         const adapter = codexPlan ? await installAdapter(target.agentDir, codexPlan) : undefined;
         const legacyClaudeCoreRestored = legacyClaude.files.length ? await applyClaudeRestore(legacyClaude) : undefined;
         const catalog = codex && target.settings.suppressExplicitDelegationPrompt ? await refreshCatalog(target.agentDir) : undefined;
@@ -307,7 +352,7 @@ export default definePluginEntry({
           ? `${result.activation} The 0.4 Claude CLI patch was removed from OpenClaw core: restart the Gateway to reload the restored core.`
           : result.activation;
         console.log(JSON.stringify({ ...result, activation, adapter, detection: { resolver: detection.resolver, models: detection.detections },
-          ...remote ? { remotePrompt: remote } : {}, ...codexPolicies ? { codexPolicies } : {}, ...claudePolicy ? { claudePolicy } : {}, catalog, codexSkills,
+          ...remote ? { remotePrompt: remote } : {}, ...codexPolicies ? { codexPolicies } : {}, ...claudePolicy ? { claudePolicy } : {}, ...openclawPolicy ? { openclawPolicy } : {}, catalog, codexSkills,
           ...legacyClaudeCoreRestored ? { legacyClaudeCoreRestored, restartRequired: true } : {} }, null, 2));
       });
       root.command("restore").description("Restore owned prompt components; pause automatic management and retain files")
@@ -329,10 +374,18 @@ export default definePluginEntry({
           }
           const codexAdapter = await applyAdapterRestore(codexPlan);
           const legacyClaudeCore = await applyClaudeRestore(claudePlan);
+          const restoreActivation = legacyClaudeCore.restartRequired
+            ? "The 0.4 Claude CLI patch was removed from OpenClaw core: restart the Gateway to reload the restored core."
+            : enrollment?.runtimes.includes("claude-cli") && enrollment?.runtimes.includes("openclaw")
+              ? "The target agent's next Claude CLI and OpenClaw turns use OpenClaw's prompt."
+              : enrollment?.runtimes.includes("claude-cli")
+                ? "The target agent's next Claude CLI turn uses OpenClaw's prompt."
+                : enrollment?.runtimes.includes("openclaw")
+                  ? "The target agent's next OpenClaw turn uses OpenClaw's prompt without the fleet policy."
+                  : undefined;
           console.log(JSON.stringify({ ...prompt, ...codexAdapter.ownership !== "none" ? { codexAdapter } : {}, ...legacyClaudeCore.ownership !== "none" ? { legacyClaudeCore } : {},
-            ...legacyClaudeCore.restartRequired ? { activation: "The 0.4 Claude CLI patch was removed from OpenClaw core: restart the Gateway to reload the restored core." }
-              : enrollment?.runtimes.includes("claude-cli") ? { activation: "The target agent's next Claude CLI turn uses OpenClaw's prompt." } : {} }, null, 2));
+            ...restoreActivation ? { activation: restoreActivation } : {} }, null, 2));
         });
-    }, { descriptors: [{ name: "codex-prompt", description: "Manage an agent-scoped fleet prompt for Codex and Claude CLI", hasSubcommands: true }] });
+    }, { descriptors: [{ name: "codex-prompt", description: "Manage an agent-scoped fleet prompt for Codex, Claude CLI, and OpenClaw", hasSubcommands: true }] });
   },
 });
