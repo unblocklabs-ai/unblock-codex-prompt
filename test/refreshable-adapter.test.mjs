@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import vm from "node:vm";
-import { patchAdapterSources, prepareAdapter, installAdapter, planAdapterRestore, applyAdapterRestore, adapterStatus } from "../dist/adapter.js";
+import { patchAdapterSources, prepareAdapter, installAdapter, planAdapterRestore, applyAdapterRestore, adapterStatus, parseInspectedCodexPluginDir } from "../dist/adapter.js";
 import { compilePrompt } from "../dist/compiler.js";
 import { restorePrompt, syncPrompt } from "../dist/manager.js";
 const restoreAdapter = async agentDir => applyAdapterRestore(await planAdapterRestore(agentDir));
@@ -518,4 +518,157 @@ test("2026.11.12 base-placement layout overrides placeCodexBaseInstructions and 
   assert.equal((await installAdapter(installAgentDir, await prepareAdapter(installAgentDir, "main", undefined))).adapterChanged, false);
   await restoreAdapter(installAgentDir);
   assert.deepEqual(await Promise.all(bpNames.map(name => readFile(join(pkgDir, "dist", ".setup", name), "utf8"))), bpSources);
+});
+
+test("2026.12.5 session-project layout preserves sessionProjectGuidance, compacts skills, overrides base placement, and auto-discovers upgraded generations", async t => {
+  const spFixture = JSON.parse(await readFile(new URL("./fixtures/adapter-session-project.json", import.meta.url), "utf8"));
+  const spNames = Object.keys(spFixture.bundles);
+  const spSources = Object.values(spFixture.bundles);
+  const compiled = await compilePrompt("STD BASE", "/workspace", undefined, {
+    default: { text: "STD BASE", url: "https://example.test/prompt", revision: "rev-std", checkedAt: 10 },
+    gpt62: { text: "GPT62 BASE", url: "https://example.test/prompt?runtime=codex-gpt-6.2", revision: "rev-62", checkedAt: 10 },
+    primaryFamily: "default",
+  });
+  const agentDir = await enroll(t, compiled.prompt, compiled.bundle);
+  const patched = patchAdapterSources(spSources, agentDir, "main");
+  const globals = {
+    unblockPromptCreateRequire: createRequire,
+    joinPresentSections: (...parts) => parts.filter(part => part?.trim()).join("\n\n"),
+    flattenCodexDynamicToolFunctions: specs => specs.flatMap(spec => spec.tools ?? [spec]),
+    normalizeLowercaseStringOrEmpty: value => value?.toLowerCase() ?? "",
+    asOptionalRecord: value => value && typeof value === "object" ? value : undefined,
+    shouldIncludeAgentHarnessRuntimeContext: () => true,
+    isMessageOnlyCodexSourceReply: () => false,
+    isCodexRingZeroThread: (params, hostSystemAgentActive) => Boolean(params.ringZero || hostSystemAgentActive),
+    readCodexConfigValue: (config, key) => config?.[key],
+    buildCodexBaseInstructions: () => "UPSTREAM STOCK OPENCLAW BASE",
+    usesManagedCollaboration: () => false,
+    buildCodexDefaultCollaborationPolicy: () => "<collaboration_mode>COLLAB</collaboration_mode>",
+    buildCodexRuntimeThreadConfigForRun: (_params, config) => config ?? {},
+    resolveDirectOnlyToolNamespaces: () => [],
+    resolveCodexThreadApprovalsReviewer: () => "user",
+    codexThreadSandboxOrPermissions: () => ({ sandbox: "read-only" }),
+    listToolPromptGuidance: () => [],
+    listRegisteredPluginAgentPromptGuidance: () => [],
+    buildCredentialSafetyPrompt: () => "NATIVE CREDENTIAL GUIDANCE",
+    buildDelegationGuidanceSection: () => [],
+    buildUiPresentationPrompt: () => undefined,
+    resolveMainSessionDelegationMode: () => "off",
+    deniesCodexNativeDelegation: () => false,
+    isCodexResponsesOAuthRun: () => false,
+    isSystemAgentOnlyCodexDynamicToolAllowlist: () => false,
+    shouldDisableCodexToolSearchForModel: () => false,
+    resolveAgentWorkspaceMemoryRouting: () => ({ memoryToolNames: ["memory_search"], memoryToolRouted: true }),
+    prepareAgentWorkspaceContext: async () => ({
+      bootstrapFiles: [], contextFiles: [], promptContextFiles: [], memoryReferenceFiles: [], memoryToolRoutedBootstrapFiles: [],
+      personaFiles: [{ path: "USER.md", content: "PERSONAL USER", personalUser: true }],
+      instructionSnapshot: { files: ["AGENTS.md"], instructions: "NATIVE AGENTS" },
+      personaInstructions: "COMBINED PERSONA", sharedPersonaInstructions: "SHARED PERSONA",
+      memoryRecallInstructions: "UPSTREAM MEMORY",
+    }),
+    renderCodexWorkspaceBootstrapPromptContext: () => "OPERATIONAL CONTEXT",
+    renderCodexWorkspaceMemoryInstructions: ({ memoryRecallInstructions }) => memoryRecallInstructions,
+    CODEX_NATIVE_PROJECT_DOC_BASENAMES: new Set(["agents.md"]),
+    CODEX_BOOTSTRAP_CONTEXT_ORDER: new Map(),
+    embeddedAgentLog: { warn: (...args) => { throw new Error(JSON.stringify(args)); } },
+    compactCatalogForSkillRead: (trimmed, includeFull) => `COMPACT(${includeFull}): ${trimmed}`,
+    withoutGatewayOnlySkillLocations: trimmed => trimmed,
+  };
+  const contexts = patched.map(source => {
+    const ctx = vm.createContext({ ...globals });
+    vm.runInContext(source.replace(/^import .*;\n/mu, "").replace("import.meta.url", '"file:///adapter.js"'), ctx);
+    return ctx;
+  });
+  const owner = name => contexts.find(ctx => typeof ctx[name] === "function");
+
+  const config = {
+    agents: { list: [{ id: "main", model: { primary: "openai/gpt-6.1-sol" } }] },
+    plugins: { entries: { "unblock-codex-prompt": { enabled: true, config: { frozenContext: true } } } },
+  };
+  const authoredOpts = {
+    config: { model_instructions_file: "/agent/codex-home/unblock-codex-prompt.md" },
+    nativeConfig: { config: { model_instructions_file: "/agent/codex-home/unblock-codex-prompt.md" } },
+    cwd: "/project",
+    appServer: { start: {}, approvalPolicy: "never" },
+  };
+
+  // Normal run: workspace preserves sessionProjectGuidance, relays shared persona & compacted skills, suppresses memory.
+  const stdParams = {
+    agentId: "main", modelId: "openai/gpt-6.1-sol", extraSystemPrompt: "ROUTING", config,
+    prepareSessionProjectGuidance: async () => "PROJECT GUIDANCE",
+  };
+  const ws = await owner("buildCodexWorkspaceBootstrapContext").buildCodexWorkspaceBootstrapContext({
+    params: stdParams, resolvedWorkspace: "/workspace", executionWorkspace: "/project", effectiveWorkspace: "/project",
+    sessionAgentId: "main", tools: [{ name: "session_project" }, { name: "skills_read" }],
+  });
+  assert.equal(ws.sessionProjectGuidance, "PROJECT GUIDANCE");
+  assert.equal(ws.sharedPersonaInstructions, undefined);
+  assert.equal(ws.memoryInstructions, undefined);
+  assert.match(ws.personaInstructions, /PERSONAL USER/);
+  const skills = owner("renderCodexSkillsInstructions").renderCodexSkillsInstructions({
+    attempt: stdParams, skillsPrompt: "SKILL LIST", dynamicTools: [{ name: "skills_read" }],
+  });
+  assert.equal(skills, undefined);
+  const stdCfg = owner("buildCodexThreadConfiguration").buildCodexThreadConfiguration(stdParams, authoredOpts);
+  assert.match(stdCfg.developerInstructions, /COMPACT\(true\): SKILL LIST/);
+  assert.match(stdCfg.developerInstructions, /SHARED PERSONA/);
+  assert.match(stdCfg.developerInstructions, /ROUTING/);
+  const stdPlaced = owner("placeCodexBaseInstructions").placeCodexBaseInstructions(stdParams, authoredOpts, stdCfg.developerInstructions, { baseInstructions: "" });
+  assert.match(stdPlaced.baseInstructions, /^STD BASE\n\n## Memory reference\n/);
+  assert.doesNotMatch(stdPlaced.developerInstructions, /UPSTREAM STOCK OPENCLAW BASE/);
+
+  // Lightweight run clears sessionProjectGuidance too.
+  const lightWs = await owner("buildCodexWorkspaceBootstrapContext").buildCodexWorkspaceBootstrapContext({
+    params: { ...stdParams, bootstrapContextMode: "lightweight" }, resolvedWorkspace: "/workspace",
+    executionWorkspace: "/project", effectiveWorkspace: "/project", sessionAgentId: "main", tools: [{ name: "session_project" }],
+  });
+  assert.equal(lightWs.sessionProjectGuidance, undefined);
+
+  // Hash-change fail-closed guard covers changed 2026.12.5 functions.
+  for (const name of ["renderCodexSkillsInstructions", "refreshCodexThreadInstructions", "buildCodexParentLocalInstructions", "prepareCodexAttemptContext"]) {
+    const mutated = spSources.map(s => s.replace(`function ${name}(`, `function ${name}(/* changed */`));
+    assert.throws(() => patchAdapterSources(mutated, agentDir, "main"), /Unsupported Codex context assembly/);
+  }
+  const mutatedResume = spSources.map(s => s.replace("async function resumeExistingCodexThread(", "async function resumeExistingCodexThread(/* changed */"));
+  assert.throws(() => patchAdapterSources(mutatedResume, agentDir, "main"), /Unsupported Codex operational context/);
+
+  // parseInspectedCodexPluginDir accepts clean, leading/trailing log-wrapped official JSON and rejects untrusted/foreign payloads.
+  assert.equal(parseInspectedCodexPluginDir(JSON.stringify({ plugin: { packageName: "@openclaw/codex", trustedOfficialInstall: true, rootDir: "/opt/codex" } })), "/opt/codex");
+  assert.equal(parseInspectedCodexPluginDir("[plugins] {not json}\n" + JSON.stringify({ plugin: { packageName: "@openclaw/codex", trustedOfficialInstall: true, rootDir: "/opt/codex2" } }) + "\n[plugins] done\n"), "/opt/codex2");
+  assert.equal(parseInspectedCodexPluginDir(JSON.stringify({ plugin: { packageName: "@openclaw/codex", trustedOfficialInstall: false, rootDir: "/opt/codex" } })), undefined);
+  assert.equal(parseInspectedCodexPluginDir(JSON.stringify({ plugin: { packageName: "other/codex", trustedOfficialInstall: true, rootDir: "/opt/codex" } })), undefined);
+
+  // Full install, first-sync discovery, generation-swap upgrade auto-discovery, active-root conflict check, idempotence & restore.
+  const bpFixture = JSON.parse(await readFile(new URL("./fixtures/adapter-base-placement.json", import.meta.url), "utf8"));
+  const root = await mkdtemp(join(await realpath(tmpdir()), "adapter-2026-12-5-"));
+  t.after(() => rm(root, { recursive: true }));
+  const oldPkgDir = join(root, "codex-old");
+  const newPkgDir = join(root, "codex-new");
+  const installAgentDir = join(root, "agent");
+  await mkdir(join(installAgentDir, "codex-home"), { recursive: true });
+  await mkdir(join(oldPkgDir, "dist", ".setup"), { recursive: true });
+  await writeFile(join(oldPkgDir, "package.json"), JSON.stringify({ name: "@openclaw/codex", version: "2026.11.12" }));
+  for (const [name, src] of Object.entries(bpFixture.bundles)) await writeFile(join(oldPkgDir, "dist", ".setup", name), src);
+
+  // First sync auto-discovers without --codex-plugin-dir; failed discovery surfaces the reason.
+  await assert.rejects(() => prepareAdapter(installAgentDir, "main", undefined, async () => { throw new Error("cli unavailable"); }), /auto-discovery failed: cli unavailable/);
+  await installAdapter(installAgentDir, await prepareAdapter(installAgentDir, "main", undefined, async () => oldPkgDir));
+
+  // If a new generation exists while the old one is still patched on disk, discovery refuses a silent stale re-patch.
+  await mkdir(join(newPkgDir, "dist", ".setup"), { recursive: true });
+  await writeFile(join(newPkgDir, "package.json"), JSON.stringify({ name: "@openclaw/codex", version: "2026.12.5" }));
+  for (const [i, name] of spNames.entries()) await writeFile(join(newPkgDir, "dist", ".setup", name), spSources[i]);
+  await assert.rejects(() => prepareAdapter(installAgentDir, "main", undefined, async () => newPkgDir), /Restore the previous adapter before changing Codex installations/);
+
+  // Once the old generation is deleted (superseded by OpenClaw upgrade), discovery smoothly installs 2026.12.5.
+  await rm(oldPkgDir, { recursive: true, force: true });
+  await assert.rejects(() => prepareAdapter(installAgentDir, "main", undefined, async () => undefined), /Recorded @openclaw\/codex directory is missing.*auto-discovery failed/);
+  const upgradedPlan = await prepareAdapter(installAgentDir, "main", undefined, async () => newPkgDir);
+  await installAdapter(installAgentDir, upgradedPlan);
+  const st = await adapterStatus(installAgentDir);
+  assert.equal(st.installed, true);
+  assert.equal(st.packageVersion, "2026.12.5");
+  assert.equal((await installAdapter(installAgentDir, await prepareAdapter(installAgentDir, "main", undefined, async () => newPkgDir))).adapterChanged, false);
+  await restoreAdapter(installAgentDir);
+  assert.deepEqual(await Promise.all(spNames.map(name => readFile(join(newPkgDir, "dist", ".setup", name), "utf8"))), spSources);
 });

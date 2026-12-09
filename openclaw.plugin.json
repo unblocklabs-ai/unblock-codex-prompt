@@ -1,7 +1,7 @@
 {
   "id": "unblock-codex-prompt",
   "name": "Unblock Codex Prompt",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "description": "Maintain an agent-scoped fleet prompt for Codex (model_instructions_file), Claude CLI (before_prompt_build systemPrompt), and OpenClaw embedded harness (before_prompt_build prependSystemContext).",
   "activation": {
     "onStartup": true

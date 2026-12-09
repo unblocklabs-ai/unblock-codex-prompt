@@ -1,5 +1,7 @@
+import { execFile } from "node:child_process";
 import { lstat, readFile, readdir } from "node:fs/promises";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { parse, type FunctionDeclaration } from "acorn";
 import { readOptional, sha256 } from "./manager.js";
 import { applyPatchedRestore, beginPatch, installPatch, openPatchedFiles, patchedFilesOwnership, patchedFilesStatus, planPatchedRestore, type PatchedFile, type PatchedFileSet, type RestorePlan } from "./patched-files.js";
@@ -7,6 +9,8 @@ import { openclawRoot } from "./compiler.js";
 import { assertSupportedVersion, MINIMUM_OPENCLAW } from "./compatibility.js";
 import { managedTargetSource } from "./managed-target.js";
 import { codexBridgeSource } from "./codex-bridge-source.js";
+
+const execFileAsync = promisify(execFile);
 
 const MARKER = "// unblock-codex-prompt bridge v1";
 const BUNDLE_NAME = /^(?:thread-(?:lifecycle|requests|policy)|dynamic-tools|attempt-workspace-context|run-attempt|native-skill-isolation)-[\w-]+\.m?js$/u;
@@ -46,7 +50,17 @@ const BASE_PLACEMENT_CONTEXT_HASHES = {
   resolveCodexOpenClawBaseInstructions: "159dc3d22aebcc99a19d41d4c992be9d1de295a5e647effc7c43aa2a636df7df",
   placeCodexBaseInstructions: "6bc14dbf1910f21cb09faf27f3a9ddfa720cd38168d9ccbe2c67ab47e581d22b",
 };
-type AdapterLayout = "refreshable" | "splitPersona" | "basePlacement";
+// 2026.12.5 adds optional sessionProjectGuidance to workspace/refreshable/parent-local context,
+// compacts skills catalog when skills_read is present, and updates attempt/handoff carriers.
+const SESSION_PROJECT_CONTEXT_HASHES = {
+  ...BASE_PLACEMENT_CONTEXT_HASHES,
+  buildCodexWorkspaceBootstrapContext: "004ab589b73e5fa694d222ab9e7c6b929abe7fccd51002440e6af74a6b8c97f8",
+  renderCodexSkillsInstructions: "fe7053748ed65986f0dfe48a3d60fb08f7c79d7c4184ed73cbdb8a78734d3c63",
+  prepareCodexAttemptContext: "027059b46c71b5126220d64c1c794cdb754df1c224eb08117d1e4863c7f38d03",
+  buildCodexParentLocalInstructions: "ac921f30a232b3f611f98561039079d0fc9d130c0a31389405d7e6b411771d88",
+  refreshCodexThreadInstructions: "18ed2cd3252002fdda5ab816d0e9d56873eb99556a33866b19ab1a4ee57b2bf4",
+};
+type AdapterLayout = "refreshable" | "splitPersona" | "basePlacement" | "sessionProject";
 type AdapterFunction = { node: FunctionDeclaration; bundle: number };
 /** packageVersion (recorded since 0.4) lets restore tell an updater's replacement from a foreign edit. */
 type Receipt = ({ schema: 1; packageDir: string } & PatchedFile) | { schema: 2; packageDir: string; packageVersion?: string; files: PatchedFile[] };
@@ -174,19 +188,28 @@ export function patchAdapterSources(sources: string[], agentDir: string, agentId
   }
   const workspace = find("buildCodexWorkspaceBootstrapContext");
   const workspaceHash = sha256(sources[workspace.bundle]!.slice(workspace.node.start, workspace.node.end));
-  const layout: AdapterLayout = workspaceHash === BASE_PLACEMENT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
-    ? "basePlacement"
-    : workspaceHash === SPLIT_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
-      ? "splitPersona"
-      : "refreshable";
+  const layout: AdapterLayout = workspaceHash === SESSION_PROJECT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+    ? "sessionProject"
+    : workspaceHash === BASE_PLACEMENT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+      ? "basePlacement"
+      : workspaceHash === SPLIT_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+        ? "splitPersona"
+        : "refreshable";
   const prefix = bridgePrefix(agentDir, agentId);
   return patchOperationalAdapter(patchRefreshableAdapter(sources, find, prefix, layout), prefix, layout);
 }
 
 function patchRefreshableAdapter(sources: string[], find: (name: string) => AdapterFunction, prefix: string, layout: AdapterLayout) {
   const splitPersona = layout !== "refreshable";
-  const basePlacement = layout === "basePlacement";
-  const expectedHashes = basePlacement ? BASE_PLACEMENT_CONTEXT_HASHES : splitPersona ? SPLIT_PERSONA_CONTEXT_HASHES : REFRESHABLE_CONTEXT_HASHES;
+  const sessionProject = layout === "sessionProject";
+  const basePlacement = layout === "basePlacement" || sessionProject;
+  const expectedHashes = sessionProject
+    ? SESSION_PROJECT_CONTEXT_HASHES
+    : basePlacement
+      ? BASE_PLACEMENT_CONTEXT_HASHES
+      : splitPersona
+        ? SPLIT_PERSONA_CONTEXT_HASHES
+        : REFRESHABLE_CONTEXT_HASHES;
   for (const [name, expected] of Object.entries(expectedHashes)) {
     const { node, bundle } = find(name);
     if (sha256(sources[bundle]!.slice(node.start, node.end)) !== expected) {
@@ -222,7 +245,8 @@ function patchRefreshableAdapter(sources: string[], find: (name: string) => Adap
   //   exactly as upstream renders it (nothing when upstream renders nothing);
   // - persona: SOUL, IDENTITY and shared USER; on split-persona hosts the personal USER
   //   stays on the original parent-only inference route and is never persisted by the bridge.
-  // Memory stays suppressed at its producer; native AGENTS stays live.
+  // Memory stays suppressed at its producer; native AGENTS stays live; on 2026.12.5
+  // sessionProjectGuidance stays on upstream's refreshable/parent-local route (cleared on lightweight runs).
   const skillsWrapper = `function renderCodexSkillsInstructions(params) {
   const policy = unblockFrozenPolicy(params.attempt);
   if (policy !== null && params.attempt.bootstrapContextMode === "lightweight") return;
@@ -239,7 +263,7 @@ function patchRefreshableAdapter(sources: string[], find: (name: string) => Adap
   // OpenClaw skips bootstrap files, but can still carry cached workspace instructions.
   if (params.params.bootstrapContextMode === "lightweight") return { ...context,
     threadDeveloperInstructionFiles: [], threadDeveloperInstructions: undefined, promptContext: undefined,
-    personaInstructions: undefined, sharedPersonaInstructions: undefined, memoryInstructions: undefined };
+    personaInstructions: undefined, sharedPersonaInstructions: undefined, memoryInstructions: undefined${sessionProject ? ", sessionProjectGuidance: undefined" : ""} };
   unblockRelay(params.params, "persona", context.${splitPersona ? "sharedPersonaInstructions" : "personaInstructions"});
   ${splitPersona ? `const personal = context.personaFiles?.filter(file => file.personalUser === true) ?? [];
   const personaInstructions = personal.length ? ["## Personal USER.md (current request only)", ...personal.map(file => "### " + file.path + "\\n\\n" + file.content)].join("\\n\\n") : undefined;` : "const personaInstructions = undefined;"}
@@ -299,15 +323,19 @@ const OPERATIONAL_HASHES = {
 
 function patchOperationalAdapter(sources: string[], prefix: string, layout: AdapterLayout) {
   const splitPersona = layout !== "refreshable";
-  const basePlacement = layout === "basePlacement";
+  const sessionProject = layout === "sessionProject";
+  const basePlacement = layout === "basePlacement" || sessionProject;
   const functionsByBundle = sources.map(source => parse(source, { ecmaVersion: "latest", sourceType: "module" }).body
     .filter(node => node.type === "FunctionDeclaration"));
   const names = functionsByBundle.flat().map(node => node.id?.name);
-  const hashes = basePlacement ? { ...OPERATIONAL_HASHES,
+  const basePlacementHashes = { ...OPERATIONAL_HASHES,
     buildTurnStartParams: "734558ecc9adf1193ea338a848d032140a36a5a64cc4f8461a988b7c02771e1a",
     resumeExistingCodexThread: "3632b8872027a4aaed62ba1eb8a9f9f45a6b5b72d78e49fddc4dca06d44ec042",
     refreshCodexThreadPolicy: "1d4b982cf47ec9ea6f09a6d90d3fe1b53a43f7d50cb4fcb719911de94dec7ff7",
-  } : splitPersona ? { ...OPERATIONAL_HASHES,
+  };
+  const hashes = sessionProject ? { ...basePlacementHashes,
+    resumeExistingCodexThread: "584dd8afd87c04b1433aa7306bfd85379654557e20cda815e641a83283be8f6c",
+  } : basePlacement ? basePlacementHashes : splitPersona ? { ...OPERATIONAL_HASHES,
     buildTurnStartParams: "734558ecc9adf1193ea338a848d032140a36a5a64cc4f8461a988b7c02771e1a",
     resumeExistingCodexThread: "659dddc25b0aa3e1f3929d663879b421f6803c1bb66e9ba2f91f9d0a2dd85a61",
   } : OPERATIONAL_HASHES;
@@ -345,13 +373,90 @@ function patchOperationalAdapter(sources: string[], prefix: string, layout: Adap
   });
 }
 
-export async function prepareAdapter(agentDir: string, agentId: string, suppliedDir: string | undefined) {
+/** Parse `openclaw plugins inspect codex --json` output for a trusted official @openclaw/codex rootDir. */
+export function parseInspectedCodexPluginDir(stdout: string): string | undefined {
+  const tryParse = (text: string): string | undefined => {
+    try {
+      const parsed: unknown = JSON.parse(text);
+      const plugin = parsed && typeof parsed === "object" && "plugin" in parsed ? parsed.plugin : undefined;
+      if (!plugin || typeof plugin !== "object") return undefined;
+      const record = plugin as Record<string, unknown>;
+      if (record.packageName === "@openclaw/codex" && record.trustedOfficialInstall === true &&
+          typeof record.rootDir === "string" && isAbsolute(record.rootDir)) {
+        return resolve(record.rootDir);
+      }
+    } catch { /* ignore non-JSON slice */ }
+    return undefined;
+  };
+  const trimmed = stdout.trim();
+  if (trimmed.startsWith("{")) {
+    const direct = tryParse(trimmed);
+    if (direct) return direct;
+  }
+  // Scan balanced JSON objects in case plugins emit leading or trailing log lines on stdout.
+  for (let start = stdout.indexOf("{"); start !== -1; start = stdout.indexOf("{", start + 1)) {
+    let depth = 0, inString = false, escaped = false;
+    for (let i = start; i < stdout.length; i++) {
+      const ch = stdout[i]!;
+      if (inString) {
+        if (escaped) escaped = false;
+        else if (ch === "\\") escaped = true;
+        else if (ch === '"') inString = false;
+      } else if (ch === '"') inString = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) {
+          const hit = tryParse(stdout.slice(start, i + 1));
+          if (hit) return hit;
+          break;
+        }
+      }
+    }
+  }
+  return undefined;
+}
+
+/** Auto-discover the active official @openclaw/codex package directory from the running OpenClaw CLI. */
+export async function discoverCodexPluginDir(): Promise<string | undefined> {
+  const cli = join(await openclawRoot(), "openclaw.mjs");
+  const { stdout } = await execFileAsync(process.execPath, [cli, "plugins", "inspect", "codex", "--json"], {
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  return parseInspectedCodexPluginDir(stdout);
+}
+
+export async function prepareAdapter(agentDir: string, agentId: string, suppliedDir: string | undefined, discover?: () => Promise<string | undefined>) {
   await openclawRoot();
   const set = codexFiles(agentDir);
   const opened = await openPatchedFiles(set);
-  // A cleared receipt still remembers the package for a sync without --codex-plugin-dir.
-  const packageDir = suppliedDir ? resolve(suppliedDir) : opened.recorded?.root;
-  if (!packageDir) throw new Error("First frozen sync requires --codex-plugin-dir from openclaw plugins inspect codex --json");
+  // Explicit --codex-plugin-dir always wins. Otherwise, when discovery is available, query the
+  // active @openclaw/codex install so upgrades that keep old generation directories on disk never
+  // silently re-patch an inactive install; fall back to a readable recorded root if discovery fails.
+  let packageDir: string | undefined;
+  let discoverFailure: string | undefined;
+  if (suppliedDir) {
+    packageDir = resolve(suppliedDir);
+  } else {
+    if (discover) {
+      try {
+        const discovered = await discover();
+        if (discovered) packageDir = resolve(discovered);
+        else discoverFailure = "openclaw plugins inspect codex --json did not return a trusted official @openclaw/codex rootDir";
+      } catch (error) {
+        discoverFailure = error instanceof Error ? error.message : String(error);
+      }
+    }
+    if (!packageDir && opened.recorded?.root && await readOptional(join(opened.recorded.root, "package.json")) !== null) {
+      packageDir = opened.recorded.root;
+    }
+  }
+  if (!packageDir) {
+    const detail = discoverFailure ? ` (auto-discovery failed: ${discoverFailure})` : "";
+    throw new Error(opened.recorded
+      ? `Recorded @openclaw/codex directory is missing${detail}; pass --codex-plugin-dir from openclaw plugins inspect codex --json`
+      : `First frozen sync requires --codex-plugin-dir from openclaw plugins inspect codex --json${detail}`);
+  }
   const patch = await beginPatch(set, opened, packageDir);
   const pkg: unknown = JSON.parse(await readFile(join(packageDir, "package.json"), "utf8"));
   if (!pkg || typeof pkg !== "object" || !("name" in pkg) || pkg.name !== "@openclaw/codex") throw new Error("Expected the official @openclaw/codex package");

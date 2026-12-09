@@ -2,7 +2,7 @@ import { listAgentIds, resolveAgentDir, resolveAgentWorkspaceDir } from "opencla
 import { definePluginEntry, type OpenClawConfig } from "openclaw/plugin-sdk/plugin-entry";
 import { parseConfig, PLUGIN_ID } from "./config.js";
 import { promptStatus, readEnrollment, restorePrompt, syncPrompt, refreshSharedPrompt, type Enrollment, type ManagedRuntime } from "./manager.js";
-import { adapterStatus, applyAdapterRestore, codexAdapterOwnership, installAdapter, planAdapterRestore, prepareAdapter } from "./adapter.js";
+import { adapterStatus, applyAdapterRestore, codexAdapterOwnership, discoverCodexPluginDir, installAdapter, planAdapterRestore, prepareAdapter } from "./adapter.js";
 import { applyClaudeRestore, claudeAdapterStatus, planClaudeRestore } from "./claude-adapter.js";
 import { bootstrapMaxChars, buildClaudeSystemPrompt, bootstrapTotalMaxChars, includeBootstrap } from "./claude-prompt.js";
 import { fetchAndCompile } from "./compiler.js";
@@ -300,7 +300,7 @@ export default definePluginEntry({
         .action(async () => console.log(JSON.stringify(await refresh(await resolveTarget(config)), null, 2)));
       const sync = root.command("sync").description("Explicitly refresh the prompt snapshot, install the reviewed Codex adapter and enable Claude CLI / OpenClaw prompts for configured runtimes")
         .option("--adopt", "Take ownership of an existing custom prompt pointer")
-        .option("--codex-plugin-dir <path>", "Verified official Codex package directory (required on first Codex sync)")
+        .option("--codex-plugin-dir <path>", "Verified official Codex package directory (auto-discovered via openclaw plugins inspect codex when omitted)")
         .option("--openclaw", "Enroll OpenClaw's native embedded agent harness (prependSystemContext)");
       sync.action(async () => {
         const target = await resolveTarget(config);
@@ -330,7 +330,7 @@ export default definePluginEntry({
         let codexHome: string | undefined;
         if (codex) {
           codexHome = resolveCodexHome(target, enrollment);
-          codexPlan = await prepareAdapter(target.agentDir, target.settings.agentId, options.codexPluginDir);
+          codexPlan = await prepareAdapter(target.agentDir, target.settings.agentId, options.codexPluginDir, discoverCodexPluginDir);
         }
         // A 0.4 install patched OpenClaw core for Claude. Its restore is validated (files and
         // backups) here, before any write, and applied with this sync.
