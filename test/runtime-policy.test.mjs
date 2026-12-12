@@ -23,7 +23,7 @@ const url = "https://fleet-prompt.example.test/prompt?channel=prod";
 
 /** A stand-in for the fleet-prompt Worker. `legacy` models a pre-runtime Worker: unknown parameters are HTTP 400. */
 function worker({ legacy = false, confirmRuntime = true } = {}) {
-  const served = { codex: "CODEX POLICY A", "codex-gpt-6.2": "CODEX GPT-6.2 POLICY A", claude: "CLAUDE POLICY A" };
+  const served = { codex: "CODEX POLICY A", "codex-gpt-6.2": "CODEX GPT-6.2 POLICY A", "codex-gpt-6.3": "CODEX GPT-6.3 POLICY A", claude: "CLAUDE POLICY A" };
   const calls = [];
   const request = async target => {
     const requested = new URL(String(target));
@@ -49,20 +49,24 @@ async function sync(agentDir, w, { codex, claude, adopt = false, primaryFamily }
   return syncPrompt({ agentDir, ...compiled }, { runtimes: [...codex ? ["codex"] : [], ...claude ? ["claude-cli"] : []], adopt });
 }
 
-test("Codex-only sync and refresh fetch standard Codex (no runtime=) and GPT-6.2 (runtime=codex-gpt-6.2) and switch per session model", async () => {
+test("Codex-only sync and refresh fetch standard Codex, GPT-6.2, and GPT-6.3 and switch per session model", async () => {
   const w = worker();
   const agentDir = await dir("codex-policy");
   await sync(agentDir, w, { codex: true, claude: false });
   await refreshSharedPrompt(agentDir, w.fetchers);
-  assert.equal(w.calls.length, 4);
+  assert.equal(w.calls.length, 6);
   const standardCalls = w.calls.filter(call => !call.searchParams.has("runtime"));
   const gpt62Calls = w.calls.filter(call => call.searchParams.get("runtime") === "codex-gpt-6.2");
+  const gpt63Calls = w.calls.filter(call => call.searchParams.get("runtime") === "codex-gpt-6.3");
   assert.equal(standardCalls.length, 2);
   assert.equal(gpt62Calls.length, 2);
+  assert.equal(gpt63Calls.length, 2);
   for (const call of standardCalls) assert.equal(call.href, url, "standard Codex requests the configured URL as written");
   assert.equal(readFrozenPolicy(agentDir), "");
   assert.match(readCodexBaseInstructions(agentDir), /^CODEX POLICY A\n\n## Memory reference\n[^]*conversations\.\n$/);
   assert.match(readCodexBaseInstructions(agentDir, undefined, "full", "openai/gpt-6.2-astra"), /^CODEX GPT-6\.2 POLICY A\n\n## Memory reference\n[^]*conversations\.\n$/);
+  assert.match(readCodexBaseInstructions(agentDir, undefined, "full", "openai/gpt-6.3-astra"), /^CODEX GPT-6\.3 POLICY A\n\n## Memory reference\n[^]*conversations\.\n$/);
+  assert.equal(readCodexBaseInstructions(agentDir, undefined, "lightweight", "gpt-6.3-astra"), "CODEX GPT-6.3 POLICY A");
   assert.equal(readCodexBaseInstructions(agentDir, undefined, "lightweight", "gpt-6.2-sol"), "CODEX GPT-6.2 POLICY A");
   assert.equal(readCodexBaseInstructions(agentDir, undefined, "lightweight", "gpt-6"), "CODEX POLICY A");
   assert.doesNotMatch(readCodexBaseInstructions(agentDir), /skills catalog/i);
@@ -71,40 +75,49 @@ test("Codex-only sync and refresh fetch standard Codex (no runtime=) and GPT-6.2
   assert.equal(bundle.policy, "");
   assert.equal(bundle.remotePrompt.url, url);
   assert.equal(bundle.codexGpt62Policy.url, `${url}&runtime=codex-gpt-6.2`);
+  assert.equal(bundle.codexGpt63Policy.url, `${url}&runtime=codex-gpt-6.3`);
 });
 
-test("model-family classification and openclaw.json primary detection route gpt-6.2* vs non-6.2 models cleanly", async () => {
+test("model-family classification and openclaw.json primary detection route gpt-6.3*, gpt-6.2*, and default models cleanly", async () => {
+  for (const id of ["gpt-6.3", "gpt-6.3-astra", "openai/gpt-6.3-astra", "codex-lb/gpt-6.3-astra", "OPENAI/GPT-6.3_PREVIEW"]) {
+    assert.equal(classifyCodexModel(id), "gpt-6.3", id);
+  }
   for (const id of ["gpt-6.2", "gpt-6.2-astra", "gpt-6.2-sol", "openai/gpt-6.2-astra", "openai-codex/gpt-6.2-2026-11-18", "OPENAI/GPT-6.2_PREVIEW"]) {
     assert.equal(classifyCodexModel(id), "gpt-6.2", id);
   }
-  for (const id of ["gpt-6", "gpt-6.1", "gpt-6.20", "openai/gpt-6-astra", "gpt-5.4", "claude-opus-5", "", undefined, null]) {
+  for (const id of ["gpt-6", "gpt-6.1", "gpt-6.20", "gpt-6.30", "gpt-6.4-astra", "openai/gpt-6-astra", "gpt-5.4", "claude-opus-5", "", undefined, null]) {
     assert.equal(classifyCodexModel(id), "default", String(id));
   }
+  const gpt63Config = { agents: { defaults: { model: { primary: "openai/gpt-6.3-astra" } }, list: [{ id: "main" }] } };
   const gpt62Config = { agents: { defaults: { model: { primary: "openai/gpt-6" } }, list: [{ id: "main", model: { primary: "openai/gpt-6.2-astra" } }] } };
   const defaultConfig = { agents: { defaults: { model: { primary: "openai/gpt-6" } }, list: [{ id: "main" }] } };
+  assert.equal(configuredCodexModelFamily(gpt63Config, "main"), "gpt-6.3");
   assert.equal(configuredCodexModelFamily(gpt62Config, "main"), "gpt-6.2");
   assert.equal(configuredCodexModelFamily(defaultConfig, "main"), "default");
 
-  // Primary GPT-6.2 writes the GPT-6.2 policy into the fallback prompt file while retaining standard Codex in the bundle.
+  // Primary GPT-6.3 writes the GPT-6.3 policy into the fallback prompt file while retaining GPT-6.2 and standard Codex in the bundle.
   const w = worker();
-  const agentDir = await dir("codex-primary-62");
-  await sync(agentDir, w, { codex: true, claude: false, primaryFamily: "gpt-6.2" });
+  const agentDir = await dir("codex-primary-63");
+  await sync(agentDir, w, { codex: true, claude: false, primaryFamily: "gpt-6.3" });
   const promptFile = await readFile(files(agentDir).prompt, "utf8");
-  assert.match(promptFile, /^CODEX GPT-6\.2 POLICY A\n\n## Memory reference\n/);
-  // Without session modelId, config's primary model decides; an explicit session modelId overrides config.
+  assert.match(promptFile, /^CODEX GPT-6\.3 POLICY A\n\n## Memory reference\n/);
+  // Without session modelId, config's primary model decides; an explicit session modelId overrides config (e.g. Sol fallback).
+  assert.match(readCodexBaseInstructions(agentDir, gpt63Config), /^CODEX GPT-6\.3 POLICY A\n\n## Memory reference\n/);
   assert.match(readCodexBaseInstructions(agentDir, gpt62Config), /^CODEX GPT-6\.2 POLICY A\n\n## Memory reference\n/);
   assert.match(readCodexBaseInstructions(agentDir, defaultConfig), /^CODEX POLICY A\n\n## Memory reference\n/);
-  assert.match(readCodexBaseInstructions(agentDir, gpt62Config, "full", "openai/gpt-6"), /^CODEX POLICY A\n\n## Memory reference\n/);
-  assert.match(readCodexBaseInstructions(agentDir, defaultConfig, "full", "openai/gpt-6.2-astra"), /^CODEX GPT-6\.2 POLICY A\n\n## Memory reference\n/);
+  assert.match(readCodexBaseInstructions(agentDir, gpt63Config, "full", "openai/gpt-6.2-sol"), /^CODEX GPT-6\.2 POLICY A\n\n## Memory reference\n/);
+  assert.match(readCodexBaseInstructions(agentDir, gpt63Config, "full", "openai/gpt-6"), /^CODEX POLICY A\n\n## Memory reference\n/);
+  assert.match(readCodexBaseInstructions(agentDir, defaultConfig, "full", "openai/gpt-6.3-astra"), /^CODEX GPT-6\.3 POLICY A\n\n## Memory reference\n/);
 
-  // Updating only the GPT-6.2 policy on refresh flags nextCodexTurn and updates both file and bundle.
-  w.served["codex-gpt-6.2"] = "CODEX GPT-6.2 POLICY B";
-  const refreshed = await refreshSharedPrompt(agentDir, w.fetchers, 200, { primaryFamily: "gpt-6.2" });
+  // Updating only the GPT-6.3 policy on refresh flags nextCodexTurn and updates both file and bundle.
+  w.served["codex-gpt-6.3"] = "CODEX GPT-6.3 POLICY B";
+  const refreshed = await refreshSharedPrompt(agentDir, w.fetchers, 200, { primaryFamily: "gpt-6.3" });
   assert.equal(refreshed.changed, true);
   assert.equal(refreshed.nextCodexTurn, true);
-  assert.equal(refreshed.codexGpt62Revision, sha256("CODEX GPT-6.2 POLICY B"));
-  assert.match(await readFile(files(agentDir).prompt, "utf8"), /^CODEX GPT-6\.2 POLICY B\n\n## Memory reference\n/);
-  assert.match(readCodexBaseInstructions(agentDir, gpt62Config, "full", "gpt-6"), /^CODEX POLICY A\n\n## Memory reference\n/);
+  assert.equal(refreshed.codexGpt63Revision, sha256("CODEX GPT-6.3 POLICY B"));
+  assert.match(await readFile(files(agentDir).prompt, "utf8"), /^CODEX GPT-6\.3 POLICY B\n\n## Memory reference\n/);
+  assert.match(readCodexBaseInstructions(agentDir, gpt63Config, "full", "gpt-6.2-sol"), /^CODEX GPT-6\.2 POLICY A\n\n## Memory reference\n/);
+  assert.match(readCodexBaseInstructions(agentDir, gpt63Config, "full", "gpt-6"), /^CODEX POLICY A\n\n## Memory reference\n/);
 });
 
 test("Claude-only sync never requests the Codex artifact; the prompt file is the agent context", async () => {
@@ -133,22 +146,25 @@ test("Claude-only sync never requests the Codex artifact; the prompt file is the
   assert.match(readClaudeManagedPrompt(agentDir), /^CLAUDE POLICY B\n\n## Memory reference\n/);
 });
 
-test("a both-runtime sync fetches Codex (default + gpt-6.2) and Claude, channel preserved", async () => {
+test("a both-runtime sync fetches Codex (default + gpt-6.2 + gpt-6.3) and Claude, channel preserved", async () => {
   const w = worker();
   const agentDir = await dir("both-policy");
   const { remote, codexPolicies, claudePolicy } = await fetchAndCompile({ codex: true, claude: true, promptUrl: url, workspaceDir: agentDir, request: w.request, now: 5 });
-  assert.equal(w.calls.length, 3);
+  assert.equal(w.calls.length, 4);
   const [codexCall] = w.calls.filter(call => !call.searchParams.has("runtime"));
   const [gpt62Call] = w.calls.filter(call => call.searchParams.get("runtime") === "codex-gpt-6.2");
+  const [gpt63Call] = w.calls.filter(call => call.searchParams.get("runtime") === "codex-gpt-6.3");
   const [claudeCall] = w.calls.filter(call => call.searchParams.get("runtime") === "claude");
   assert.equal(codexCall.href, url);
   assert.deepEqual([...gpt62Call.searchParams], [["channel", "prod"], ["runtime", "codex-gpt-6.2"]]);
+  assert.deepEqual([...gpt63Call.searchParams], [["channel", "prod"], ["runtime", "codex-gpt-6.3"]]);
   assert.deepEqual([...claudeCall.searchParams], [["channel", "prod"], ["runtime", "claude"]]);
   assert.deepEqual([remote.url, claudePolicy], [url, { url: claudeCall.href, revision: sha256("CLAUDE POLICY A"), checkedAt: 5 }]);
   assert.deepEqual(codexPolicies, {
     primaryFamily: "default",
     default: { url, revision: sha256("CODEX POLICY A"), checkedAt: 5 },
     "gpt-6.2": { url: gpt62Call.href, revision: sha256("CODEX GPT-6.2 POLICY A"), checkedAt: 5 },
+    "gpt-6.3": { url: gpt63Call.href, revision: sha256("CODEX GPT-6.3 POLICY A"), checkedAt: 5 },
   });
   await sync(agentDir, w, { codex: true, claude: true });
   const bundle = await bundleOf(agentDir);
@@ -215,8 +231,8 @@ test("a failed fetch of either runtime writes nothing, and a Worker without runt
   const legacy = worker({ legacy: true });
   legacy.served.codex = "CODEX POLICY B";
   const failures = [
-    [legacy.request, /HTTP 400 for runtime=(?:codex-gpt-6\.2|claude); deploy the fleet-prompt Worker with runtime support first/],
-    [worker({ confirmRuntime: false }).request, /did not confirm runtime=(?:codex-gpt-6\.2|claude); deploy the fleet-prompt Worker/],
+    [legacy.request, /HTTP 400 for runtime=(?:codex-gpt-6\.[23]|claude); deploy the fleet-prompt Worker with runtime support first/],
+    [worker({ confirmRuntime: false }).request, /did not confirm runtime=(?:codex-gpt-6\.[23]|claude); deploy the fleet-prompt Worker/],
     [async target => { if (new URL(String(target)).searchParams.has("runtime")) throw new Error("offline"); return w.request(target); }, /offline/],
     [async target => new URL(String(target)).searchParams.has("runtime") ? new Response("down", { status: 503, headers: { "content-type": "text/plain" } }) : w.request(target), /HTTP 503/],
   ];
@@ -231,7 +247,7 @@ test("a failed fetch of either runtime writes nothing, and a Worker without runt
   await assert.rejects(readdir(join(fresh, "codex-home")), /ENOENT/);
   // The safe daily-refresh diagnostic keeps the actionable cause and nothing else.
   const diagnostic = await refreshSharedPrompt(agentDir, policyFetchers(url, legacy.request)).catch(error => refreshFailure("shared prompt", error).message);
-  assert.match(diagnostic, /^shared prompt: Prompt endpoint returned HTTP 400 for runtime=(?:codex-gpt-6\.2|claude); deploy the fleet-prompt Worker with runtime support first$/);
+  assert.match(diagnostic, /^shared prompt: Prompt endpoint returned HTTP 400 for runtime=(?:codex-gpt-6\.[23]|claude); deploy the fleet-prompt Worker with runtime support first$/);
 });
 
 test("a Claude-enrolled bundle without a valid Claude policy is an invalid state, never an upstream render", async () => {
@@ -290,10 +306,11 @@ test("status reports each runtime's policy revision and never policy text", asyn
     primaryFamily: "default",
     default: { url, revision: sha256("CODEX POLICY A"), checkedAt: 100 },
     "gpt-6.2": { url: `${url}&runtime=codex-gpt-6.2`, revision: sha256("CODEX GPT-6.2 POLICY A"), checkedAt: 100 },
+    "gpt-6.3": { url: `${url}&runtime=codex-gpt-6.3`, revision: sha256("CODEX GPT-6.3 POLICY A"), checkedAt: 100 },
   });
   assert.equal(status.configuredCodexFamily, "default");
   assert.deepEqual(status.claudePolicy, { url: `${url}&runtime=claude`, revision: sha256("CLAUDE POLICY A"), checkedAt: 100 });
-  assert.doesNotMatch(output.at(-1), /CLAUDE POLICY A|CODEX POLICY A|CODEX GPT-6\.2 POLICY A|## Memory reference/);
+  assert.doesNotMatch(output.at(-1), /CLAUDE POLICY A|CODEX POLICY A|CODEX GPT-6\.2 POLICY A|CODEX GPT-6\.3 POLICY A|## Memory reference/);
 
   await restorePrompt({ agentDir, prompt: "" });
   output.length = 0;

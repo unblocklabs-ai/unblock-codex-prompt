@@ -5,7 +5,7 @@ import { readPromptPointer } from "./toml.js";
 import { isCodexPolicyBoundary, parseClaudePolicy, parseEnrollment, parseOpenClawPolicy, parseStoredPolicy } from "./manager.js";
 import { assertDedicatedCodexHome, configuredCodexHome } from "./codex-home.js";
 import { managedTargetAgent } from "./managed-target.js";
-import { classifyCodexModel, configuredCodexModelFamily, type CodexModelFamily } from "./model-family.js";
+import { classifyCodexModel, configuredCodexModelFamily, parseCodexModelFamily, type CodexModelFamily } from "./model-family.js";
 export { normalizeOpenClawAdditions, normalizeOpenClawTurnContext } from "./context.js";
 
 function readPrivate(path: string) {
@@ -69,7 +69,7 @@ export function readFrozenPolicy(agentDir: string, config?: unknown): string | n
 
 /**
  * The verified base instructions for a managed Codex thread at start and resume.
- * Picks the GPT-6.2 or standard Codex fleet policy from the active session's `modelId`
+ * Picks the GPT-6.3, GPT-6.2, or standard Codex fleet policy from the active session's `modelId`
  * (falling back to the agent's primary model in `config`, then the bundle's recorded primary).
  * Codex reads base instructions per session rather than from history, so a refreshed policy
  * or a model switch reaches an existing thread when OpenClaw resumes it; the base file stays
@@ -83,15 +83,16 @@ export function readCodexBaseInstructions(agentDir: string, config?: unknown, co
     ? classifyCodexModel(modelId)
     : config !== undefined
       ? configuredCodexModelFamily(config, managedTargetAgent(config) ?? "main")
-      : "codexPrimaryFamily" in bundle && bundle.codexPrimaryFamily === "gpt-6.2"
-        ? "gpt-6.2"
-        : "default";
-  const hasSplitCodex = ("codexGpt62Policy" in bundle && bundle.codexGpt62Policy !== undefined) ||
+      : parseCodexModelFamily("codexPrimaryFamily" in bundle ? bundle.codexPrimaryFamily : undefined);
+  const hasSplitCodex = ("codexGpt63Policy" in bundle && bundle.codexGpt63Policy !== undefined) ||
+    ("codexGpt62Policy" in bundle && bundle.codexGpt62Policy !== undefined) ||
     ("codexDefaultPolicy" in bundle && bundle.codexDefaultPolicy !== undefined);
   if (hasSplitCodex) {
-    const selected = family === "gpt-6.2"
-      ? parseStoredPolicy("codexGpt62Policy" in bundle ? bundle.codexGpt62Policy : undefined, "Codex GPT-6.2 policy")
-      : parseStoredPolicy("codexDefaultPolicy" in bundle ? bundle.codexDefaultPolicy : undefined, "Codex default policy");
+    const selected = family === "gpt-6.3"
+      ? parseStoredPolicy("codexGpt63Policy" in bundle ? bundle.codexGpt63Policy : undefined, "Codex GPT-6.3 policy")
+      : family === "gpt-6.2"
+        ? parseStoredPolicy("codexGpt62Policy" in bundle ? bundle.codexGpt62Policy : undefined, "Codex GPT-6.2 policy")
+        : parseStoredPolicy("codexDefaultPolicy" in bundle ? bundle.codexDefaultPolicy : undefined, "Codex default policy");
     const policyText = selected.text.trim();
     if (contextMode === "lightweight") return policyText;
     const boundary = "basePromptLength" in bundle ? bundle.basePromptLength : undefined;

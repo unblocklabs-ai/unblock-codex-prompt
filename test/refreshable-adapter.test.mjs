@@ -361,10 +361,11 @@ test("managed Codex delivers the live skills catalog and the full host persona, 
   assert.equal(context.renderCodexSkillsInstructions({ attempt: { ...params, agentId: "other" }, skillsPrompt: catalog, dynamicTools: [] }), "## OpenClaw Skills\n" + catalog);
 });
 
-test("patched buildCodexThreadConfiguration selects GPT-6.2 vs standard Codex baseInstructions per session modelId", async t => {
+test("patched buildCodexThreadConfiguration selects GPT-6.3, GPT-6.2, or standard Codex baseInstructions per session modelId", async t => {
   const compiled = await compilePrompt("STD BASE", "/workspace", undefined, {
     default: { text: "STD BASE", url: "https://example.test/prompt", revision: "rev-std", checkedAt: 10 },
     gpt62: { text: "GPT62 BASE", url: "https://example.test/prompt?runtime=codex-gpt-6.2", revision: "rev-62", checkedAt: 10 },
+    gpt63: { text: "GPT63 BASE", url: "https://example.test/prompt?runtime=codex-gpt-6.3", revision: "rev-63", checkedAt: 10 },
     primaryFamily: "default",
   });
   const agentDir = await enroll(t, compiled.prompt, compiled.bundle);
@@ -393,17 +394,21 @@ test("patched buildCodexThreadConfiguration selects GPT-6.2 vs standard Codex ba
   const opts = { config: {}, cwd: "/project", appServer: { start: {}, approvalPolicy: "never" } };
   const stdReq = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "openai/gpt-6", config: baseConfig }, opts);
   const gpt62Req = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "openai/gpt-6.2-astra", config: baseConfig }, opts);
+  const gpt63Req = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "openai/gpt-6.3-astra", config: baseConfig }, opts);
   const light62Req = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6.2-sol", bootstrapContextMode: "lightweight", config: baseConfig }, opts);
-  const overrideReq = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6", config: baseConfig }, { ...opts, model: "gpt-6.2-astra" });
+  const light63Req = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6.3-astra", bootstrapContextMode: "lightweight", config: baseConfig }, opts);
+  const overrideReq = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6", config: baseConfig }, { ...opts, model: "gpt-6.3-astra" });
   const configFallbackReq = owner.buildCodexThreadConfiguration({
     agentId: "main",
-    config: { ...baseConfig, agents: { list: [{ id: "main", model: { primary: "openai/gpt-6.2-astra" } }] } },
+    config: { ...baseConfig, agents: { list: [{ id: "main", model: { primary: "openai/gpt-6.3-astra" } }] } },
   }, opts);
   assert.match(stdReq.baseInstructions, /^STD BASE\n\n## Memory reference\n/);
   assert.match(gpt62Req.baseInstructions, /^GPT62 BASE\n\n## Memory reference\n/);
+  assert.match(gpt63Req.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
   assert.equal(light62Req.baseInstructions, "GPT62 BASE");
-  assert.match(overrideReq.baseInstructions, /^GPT62 BASE\n\n## Memory reference\n/);
-  assert.match(configFallbackReq.baseInstructions, /^GPT62 BASE\n\n## Memory reference\n/);
+  assert.equal(light63Req.baseInstructions, "GPT63 BASE");
+  assert.match(overrideReq.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
+  assert.match(configFallbackReq.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
 });
 
 test("2026.11.12 base-placement layout overrides placeCodexBaseInstructions and suppresses OpenClaw base prompt even with model_instructions_file", async t => {

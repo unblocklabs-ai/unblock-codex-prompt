@@ -1,4 +1,8 @@
-export type CodexModelFamily = "default" | "gpt-6.2";
+export type CodexModelFamily = "default" | "gpt-6.2" | "gpt-6.3";
+
+export function parseCodexModelFamily(value: unknown): CodexModelFamily {
+  return value === "gpt-6.3" ? "gpt-6.3" : value === "gpt-6.2" ? "gpt-6.2" : "default";
+}
 
 function record(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
@@ -28,8 +32,8 @@ export function primaryConfiguredModel(config: unknown, agentId: string): string
 }
 
 /**
- * Strip any provider prefix (e.g. `openai/gpt-6.2-astra` -> `gpt-6.2-astra`) and classify
- * whether a Codex model belongs to the GPT-6.2 family (`gpt-6.2`, `gpt-6.2-astra`, `gpt-6.2-sol`, ...).
+ * Strip any provider prefix (e.g. `openai/gpt-6.3-astra` -> `gpt-6.3-astra`) and classify
+ * whether a Codex model belongs to the GPT-6.3 (`gpt-6.3*`) or GPT-6.2 (`gpt-6.2*`) family.
  */
 export function classifyCodexModel(modelId: unknown): CodexModelFamily {
   if (typeof modelId !== "string") return "default";
@@ -37,7 +41,9 @@ export function classifyCodexModel(modelId: unknown): CodexModelFamily {
   if (!trimmed) return "default";
   const slash = trimmed.lastIndexOf("/");
   const bare = (slash >= 0 ? trimmed.slice(slash + 1) : trimmed).trim();
-  return /^gpt-6\.2(?:$|[-_.@])/iu.test(bare) ? "gpt-6.2" : "default";
+  if (/^gpt-6\.3(?:$|[-_.@])/iu.test(bare)) return "gpt-6.3";
+  if (/^gpt-6\.2(?:$|[-_.@])/iu.test(bare)) return "gpt-6.2";
+  return "default";
 }
 
 export function configuredCodexModelFamily(config: unknown, agentId: string): CodexModelFamily {

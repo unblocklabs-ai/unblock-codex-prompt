@@ -177,6 +177,7 @@ test("remote-only CLI sync installs both prompt replacements; refresh and restor
   t.after(() => { globalThis.fetch = originalFetch; });
   let remoteText = "REMOTE A\nKeep literal {{identity}}.";
   let remoteGpt62Text = "REMOTE GPT62 A";
+  let remoteGpt63Text = "REMOTE GPT63 A";
   globalThis.fetch = async target => {
     const parsed = new URL(String(target));
     const runtime = parsed.searchParams.get("runtime");
@@ -184,8 +185,11 @@ test("remote-only CLI sync installs both prompt replacements; refresh and restor
       assert.equal(String(target), settings.promptUrl);
       return new Response(remoteText, { headers: { "content-type": "text/plain", "x-prompt-revision": sha256(remoteText) } });
     }
-    assert.equal(runtime, "codex-gpt-6.2");
-    return new Response(remoteGpt62Text, { headers: { "content-type": "text/plain", "x-prompt-revision": sha256(remoteGpt62Text), "x-prompt-runtime": runtime } });
+    if (runtime === "codex-gpt-6.2") {
+      return new Response(remoteGpt62Text, { headers: { "content-type": "text/plain", "x-prompt-revision": sha256(remoteGpt62Text), "x-prompt-runtime": runtime } });
+    }
+    assert.equal(runtime, "codex-gpt-6.3");
+    return new Response(remoteGpt63Text, { headers: { "content-type": "text/plain", "x-prompt-revision": sha256(remoteGpt63Text), "x-prompt-runtime": runtime } });
   };
   await run("sync", "--codex-plugin-dir", packageDir);
   const home = join(agentDir, "codex-home");

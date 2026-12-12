@@ -42,7 +42,7 @@ function agentContextText(workspaceDir: string) {
  *   context, so its hash still anchors the bundle and refresh has no prefix to replace.
  */
 export async function compilePrompt(base: string | null, workspaceDir: string, claude?: ClaudePolicy,
-  codexPolicies?: { default: StoredPolicy; gpt62: StoredPolicy; primaryFamily: CodexModelFamily },
+  codexPolicies?: { default: StoredPolicy; gpt62: StoredPolicy; gpt63?: StoredPolicy; primaryFamily: CodexModelFamily },
   openclaw?: StoredPolicy) {
   if (base === null && !claude && !openclaw) throw new Error("compilePrompt needs a Codex base, a Claude policy, an OpenClaw policy, or a combination");
   const agentContext = agentContextText(workspaceDir);
@@ -51,6 +51,7 @@ export async function compilePrompt(base: string | null, workspaceDir: string, c
   const codexFields = codexPolicies ? {
     codexDefaultPolicy: { ...codexPolicies.default, text: codexPolicies.default.text.trim() },
     codexGpt62Policy: { ...codexPolicies.gpt62, text: codexPolicies.gpt62.text.trim() },
+    ...codexPolicies.gpt63 ? { codexGpt63Policy: { ...codexPolicies.gpt63, text: codexPolicies.gpt63.text.trim() } } : {},
     codexPrimaryFamily: codexPolicies.primaryFamily,
   } : {};
   if (base === null) return { prompt: agentContext, bundle: { schema: 1 as const, policy: "", ...claudeFields, ...openclawFields } satisfies FrozenBundle };
@@ -60,16 +61,17 @@ export async function compilePrompt(base: string | null, workspaceDir: string, c
 
 /**
  * Everything a sync needs before it may write: every enrolled runtime's policy is fetched first
- * (Codex: standard without `runtime` plus GPT-6.2 with `runtime=codex-gpt-6.2`; Claude CLI: with
- * `runtime=claude`; OpenClaw embedded harness: with `runtime=openclaw`). Any failure throws here,
- * so nothing has been written.
+ * (Codex: standard without `runtime`, GPT-6.2 with `runtime=codex-gpt-6.2`, and GPT-6.3 with
+ * `runtime=codex-gpt-6.3`; Claude CLI: with `runtime=claude`; OpenClaw embedded harness: with
+ * `runtime=openclaw`). Any failure throws here, so nothing has been written.
  */
 export async function fetchAndCompile(options: { codex: boolean; claude: boolean; openclaw?: boolean; promptUrl: string; workspaceDir: string;
   primaryFamily?: CodexModelFamily; request?: typeof fetch; now?: number }) {
   const fetchers = policyFetchers(options.promptUrl, options.request);
-  const [codexDefaultRemote, codexGpt62Remote, claudeRemote, openclawRemote] = await Promise.all([
+  const [codexDefaultRemote, codexGpt62Remote, codexGpt63Remote, claudeRemote, openclawRemote] = await Promise.all([
     options.codex ? fetchers.codex() : undefined,
     options.codex ? fetchers.codexGpt62() : undefined,
+    options.codex ? fetchers.codexGpt63() : undefined,
     options.claude ? fetchers.claude() : undefined,
     options.openclaw ? fetchers.openclaw() : undefined,
   ]);
@@ -77,18 +79,24 @@ export async function fetchAndCompile(options: { codex: boolean; claude: boolean
   const primaryFamily: CodexModelFamily = options.primaryFamily ?? "default";
   const codexDefault = codexDefaultRemote ? { text: codexDefaultRemote.prompt, ...codexDefaultRemote.source, checkedAt } : undefined;
   const codexGpt62 = codexGpt62Remote ? { text: codexGpt62Remote.prompt, ...codexGpt62Remote.source, checkedAt } : undefined;
-  const fileRemote = codexDefaultRemote && codexGpt62Remote
-    ? (primaryFamily === "gpt-6.2" ? codexGpt62Remote : codexDefaultRemote)
-    : codexDefaultRemote;
+  const codexGpt63 = codexGpt63Remote ? { text: codexGpt63Remote.prompt, ...codexGpt63Remote.source, checkedAt } : undefined;
+  const fileRemote = codexDefaultRemote
+    ? (primaryFamily === "gpt-6.3" && codexGpt63Remote
+      ? codexGpt63Remote
+      : primaryFamily === "gpt-6.2" && codexGpt62Remote
+        ? codexGpt62Remote
+        : codexDefaultRemote)
+    : undefined;
   const claudePolicy = claudeRemote ? { text: claudeRemote.prompt, ...claudeRemote.source, checkedAt } : undefined;
   const openclawPolicy = openclawRemote ? { text: openclawRemote.prompt, ...openclawRemote.source, checkedAt } : undefined;
   const compiled = await compilePrompt(fileRemote?.prompt ?? null, options.workspaceDir, claudePolicy,
-    codexDefault && codexGpt62 ? { default: codexDefault, gpt62: codexGpt62, primaryFamily } : undefined, openclawPolicy);
+    codexDefault && codexGpt62 && codexGpt63 ? { default: codexDefault, gpt62: codexGpt62, gpt63: codexGpt63, primaryFamily } : undefined, openclawPolicy);
   if (fileRemote) Object.assign(compiled.bundle, { remotePrompt: { ...fileRemote.source, checkedAt } });
-  const codexPolicies = codexDefault && codexGpt62 ? {
+  const codexPolicies = codexDefault && codexGpt62 && codexGpt63 ? {
     primaryFamily,
     default: { url: codexDefault.url, revision: codexDefault.revision, checkedAt },
     "gpt-6.2": { url: codexGpt62.url, revision: codexGpt62.revision, checkedAt },
+    "gpt-6.3": { url: codexGpt63.url, revision: codexGpt63.revision, checkedAt },
   } : undefined;
   return { compiled, remote: fileRemote?.source, codexPolicies,
     claudePolicy: claudePolicy && { url: claudePolicy.url, revision: claudePolicy.revision, checkedAt },

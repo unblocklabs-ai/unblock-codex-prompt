@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, readFile, rename, rmdir, unlink, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { agentCodexHome, assertDedicatedCodexHome } from "./codex-home.js";
-import type { CodexModelFamily } from "./model-family.js";
+import { parseCodexModelFamily, type CodexModelFamily } from "./model-family.js";
 import { readPromptPointer, setPromptPointer } from "./toml.js";
 
 export const RUNTIMES = ["codex", "claude-cli", "openclaw"] as const;
@@ -23,7 +23,7 @@ export type ClaudePolicy = StoredPolicy;
  */
 export type FrozenBundle = { schema: 1; policy: string; basePromptLength?: number;
   remotePrompt?: { url: string; revision: string; checkedAt?: number };
-  codexDefaultPolicy?: StoredPolicy; codexGpt62Policy?: StoredPolicy; codexPrimaryFamily?: CodexModelFamily;
+  codexDefaultPolicy?: StoredPolicy; codexGpt62Policy?: StoredPolicy; codexGpt63Policy?: StoredPolicy; codexPrimaryFamily?: CodexModelFamily;
   claudePolicy?: ClaudePolicy; openclawPolicy?: StoredPolicy; agentContext?: string };
 /** First heading of the agent context, the boundary after the shared policy prefix. */
 export const MEMORY_REFERENCE_HEADER = "\n\n## Memory reference\n";
@@ -323,7 +323,7 @@ export type FetchedPolicy = () => Promise<{ prompt: string; source: { url: strin
  *   the prompt file is not touched for them.
  */
 export async function refreshSharedPrompt(agentDir: string,
-  fetchers: { codex?: FetchedPolicy; codexGpt62?: FetchedPolicy; claude?: FetchedPolicy; openclaw?: FetchedPolicy },
+  fetchers: { codex?: FetchedPolicy; codexGpt62?: FetchedPolicy; codexGpt63?: FetchedPolicy; claude?: FetchedPolicy; openclaw?: FetchedPolicy },
   now = Date.now(), options: { primaryFamily?: CodexModelFamily } = {}) {
   const target = { agentDir, prompt: "" };
   return withLock(target, async () => {
@@ -358,37 +358,51 @@ export async function refreshSharedPrompt(agentDir: string,
       try { previousCodexGpt62 = parseStoredPolicy(bundle.codexGpt62Policy, "Codex GPT-6.2 policy"); }
       catch { throw new Error("Valid enrolled remote snapshot required; run codex-prompt sync"); }
     }
+    let previousCodexGpt63: StoredPolicy | undefined;
+    if (codex && "codexGpt63Policy" in bundle && bundle.codexGpt63Policy !== undefined) {
+      try { previousCodexGpt63 = parseStoredPolicy(bundle.codexGpt63Policy, "Codex GPT-6.3 policy"); }
+      catch { throw new Error("Valid enrolled remote snapshot required; run codex-prompt sync"); }
+    }
     // Every remote snapshot records its prefix length (0.1.0 onwards); the agent context after it
     // starts with one of the accepted boundary headings (current, 0.4 branch or 0.3).
     const boundary = bundle.basePromptLength;
     if (codex && !isCodexPolicyBoundary(s.prompt, boundary)) {
       throw new Error("Frozen context boundary is ambiguous; run codex-prompt sync");
     }
-    const [codexRemote, codexGpt62Remote, claudeRemote, openclawRemote] = await Promise.all([
+    const [codexRemote, codexGpt62Remote, codexGpt63Remote, claudeRemote, openclawRemote] = await Promise.all([
       codex ? fetchers.codex?.() : undefined,
       codex ? fetchers.codexGpt62?.() : undefined,
+      codex ? fetchers.codexGpt63?.() : undefined,
       claude ? fetchers.claude?.() : undefined,
       openclaw ? fetchers.openclaw?.() : undefined,
     ]);
     if ((codex && !codexRemote) || (claude && !claudeRemote) || (openclaw && !openclawRemote)) throw new Error("Invalid shared prompt revision");
-    for (const remote of [codexRemote, codexGpt62Remote, claudeRemote, openclawRemote]) {
+    for (const remote of [codexRemote, codexGpt62Remote, codexGpt63Remote, claudeRemote, openclawRemote]) {
       if (remote && (!remote.prompt.trim() || remote.source.revision !== sha256(remote.prompt))) throw new Error("Invalid shared prompt revision");
     }
     if ((codex && await readOptional(s.files.config) !== s.config) || await readOptional(s.files.state) !== s.state) throw new Error("Enrollment or configuration changed during refresh");
-    const primaryFamily: CodexModelFamily = options.primaryFamily ?? (bundle.codexPrimaryFamily === "gpt-6.2" ? "gpt-6.2" : "default");
-    const fileRemote = codexRemote ? (primaryFamily === "gpt-6.2" && codexGpt62Remote ? codexGpt62Remote : codexRemote) : undefined;
+    const primaryFamily: CodexModelFamily = options.primaryFamily ?? parseCodexModelFamily(bundle.codexPrimaryFamily);
+    const fileRemote = codexRemote
+      ? (primaryFamily === "gpt-6.3" && codexGpt63Remote
+        ? codexGpt63Remote
+        : primaryFamily === "gpt-6.2" && codexGpt62Remote
+          ? codexGpt62Remote
+          : codexRemote)
+      : undefined;
     const prompt = fileRemote ? fileRemote.prompt.trim() + s.prompt.slice(boundary as number) : s.prompt;
     const codexDefaultPolicy: StoredPolicy | undefined = codexRemote ? { text: codexRemote.prompt.trim(), url: codexRemote.source.url,
       revision: codexRemote.source.revision, checkedAt: now } : undefined;
     const codexGpt62Policy: StoredPolicy | undefined = codexGpt62Remote ? { text: codexGpt62Remote.prompt.trim(), url: codexGpt62Remote.source.url,
       revision: codexGpt62Remote.source.revision, checkedAt: now } : undefined;
+    const codexGpt63Policy: StoredPolicy | undefined = codexGpt63Remote ? { text: codexGpt63Remote.prompt.trim(), url: codexGpt63Remote.source.url,
+      revision: codexGpt63Remote.source.revision, checkedAt: now } : undefined;
     const claudePolicy: ClaudePolicy | undefined = claudeRemote ? { text: claudeRemote.prompt.trim(), url: claudeRemote.source.url,
       revision: claudeRemote.source.revision, checkedAt: now } : undefined;
     const openclawPolicy: StoredPolicy | undefined = openclawRemote ? { text: openclawRemote.prompt.trim(), url: openclawRemote.source.url,
       revision: openclawRemote.source.revision, checkedAt: now } : undefined;
     const nextBundle = `${JSON.stringify({ ...bundle,
       ...fileRemote ? { basePromptLength: fileRemote.prompt.trim().length, remotePrompt: { ...fileRemote.source, checkedAt: now } } : {},
-      ...codexDefaultPolicy && codexGpt62Policy ? { codexDefaultPolicy, codexGpt62Policy, codexPrimaryFamily: primaryFamily } : {},
+      ...codexDefaultPolicy && codexGpt62Policy ? { codexDefaultPolicy, codexGpt62Policy, ...codexGpt63Policy ? { codexGpt63Policy } : {}, codexPrimaryFamily: primaryFamily } : {},
       ...claudePolicy ? { claudePolicy } : {}, ...openclawPolicy ? { openclawPolicy } : {}, promptSha256: sha256(prompt) }, null, 2)}\n`;
     const changed = await replaceFile(s.files.prompt, s.prompt, prompt);
     try { await replaceFile(s.files.bundle, previousBundle, nextBundle); }
@@ -399,7 +413,8 @@ export async function refreshSharedPrompt(agentDir: string,
     }
     const codexDefaultChanged = codexDefaultPolicy !== undefined && previousCodexDefault !== undefined && codexDefaultPolicy.text !== previousCodexDefault.text;
     const codexGpt62Changed = codexGpt62Policy !== undefined && (previousCodexGpt62 === undefined || codexGpt62Policy.text !== previousCodexGpt62.text);
-    const codexChanged = changed || codexDefaultChanged || codexGpt62Changed;
+    const codexGpt63Changed = codexGpt63Policy !== undefined && (previousCodexGpt63 === undefined || codexGpt63Policy.text !== previousCodexGpt63.text);
+    const codexChanged = changed || codexDefaultChanged || codexGpt62Changed || codexGpt63Changed;
     const claudeChanged = claudePolicy !== undefined && claudePolicy.text !== previousClaude?.text;
     const openclawChanged = openclawPolicy !== undefined && openclawPolicy.text !== previousOpenClaw?.text;
     // Codex's reviewed bridge resends the base file as each thread's base instructions, so a change
@@ -407,6 +422,7 @@ export async function refreshSharedPrompt(agentDir: string,
     return { changed: codexChanged || claudeChanged || openclawChanged, checkedAt: now,
       ...fileRemote ? { revision: fileRemote.source.revision, nextCodexTurn: codexChanged } : {},
       ...codexGpt62Remote ? { codexGpt62Revision: codexGpt62Remote.source.revision } : {},
+      ...codexGpt63Remote ? { codexGpt63Revision: codexGpt63Remote.source.revision } : {},
       ...claudeRemote ? { claudeRevision: claudeRemote.source.revision, nextClaudeProcess: claudeChanged } : {},
       ...openclawRemote ? { openclawRevision: openclawRemote.source.revision, nextOpenClawTurn: openclawChanged } : {} };
   });

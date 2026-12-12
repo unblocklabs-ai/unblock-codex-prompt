@@ -21,6 +21,7 @@ function worker({ legacy = false, confirmRuntime = true } = {}) {
   const served = {
     codex: "CODEX POLICY A",
     "codex-gpt-6.2": "CODEX GPT-6.2 POLICY A",
+    "codex-gpt-6.3": "CODEX GPT-6.3 POLICY A",
     claude: "CLAUDE POLICY A",
     openclaw: "OPENCLAW POLICY A",
   };

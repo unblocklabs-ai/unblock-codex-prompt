@@ -11,7 +11,7 @@ import { readClaudeManagedContext, readFrozenPolicy, readOpenClawManagedPolicy }
 import { detectConfiguredRuntimes, isOpenClawEmbeddedTurn, runtimePolicyResolver } from "./runtimes.js";
 import { policyFetchers } from "./remote.js";
 import { parseClaudePolicy, parseOpenClawPolicy, parseStoredPolicy, readOptional } from "./manager.js";
-import { configuredCodexModelFamily } from "./model-family.js";
+import { configuredCodexModelFamily, parseCodexModelFamily } from "./model-family.js";
 import { isAbsolute, join } from "node:path";
 import { CATALOG_REFRESH_MS, catalogStatus, refreshCatalog, restoreCatalog, startCatalogRefresh } from "./catalog.js";
 import { codexSkillsStatus, refreshCodexSkills, removeCodexSkills } from "./skills.js";
@@ -43,9 +43,10 @@ function codexPoliciesReceipt(bundle: unknown) {
   };
   const standard = parse("codexDefaultPolicy", "Codex default policy");
   const gpt62 = parse("codexGpt62Policy", "Codex GPT-6.2 policy");
-  if (!standard && !gpt62) return null;
-  const primaryFamily = "codexPrimaryFamily" in bundle && bundle.codexPrimaryFamily === "gpt-6.2" ? "gpt-6.2" as const : "default" as const;
-  return { primaryFamily, ...standard ? { default: standard } : {}, ...gpt62 ? { "gpt-6.2": gpt62 } : {} };
+  const gpt63 = parse("codexGpt63Policy", "Codex GPT-6.3 policy");
+  if (!standard && !gpt62 && !gpt63) return null;
+  const primaryFamily = parseCodexModelFamily("codexPrimaryFamily" in bundle ? bundle.codexPrimaryFamily : undefined);
+  return { primaryFamily, ...standard ? { default: standard } : {}, ...gpt62 ? { "gpt-6.2": gpt62 } : {}, ...gpt63 ? { "gpt-6.3": gpt63 } : {} };
 }
 
 async function refresh(target: Target, automatic = false) {
@@ -207,10 +208,11 @@ export default definePluginEntry({
           const codexChecked = remote && typeof remote === "object" && "checkedAt" in remote && typeof remote.checkedAt === "number" ? remote.checkedAt : 0;
           const codexDefaultChecked = result.codexPolicies?.default?.checkedAt ?? codexChecked;
           const codexGpt62Checked = result.codexPolicies?.["gpt-6.2"]?.checkedAt ?? codexChecked;
+          const codexGpt63Checked = result.codexPolicies?.["gpt-6.3"]?.checkedAt ?? codexChecked;
           const claudeChecked = result.claudePolicy?.checkedAt ?? 0;
           const openclawChecked = result.openclawPolicy?.checkedAt ?? 0;
           const checkedAt = Math.min(...[
-            codex ? Math.min(codexChecked, codexDefaultChecked, codexGpt62Checked) : Infinity,
+            codex ? Math.min(codexChecked, codexDefaultChecked, codexGpt62Checked, codexGpt63Checked) : Infinity,
             result.claudePolicy !== undefined ? claudeChecked : Infinity,
             result.openclawPolicy !== undefined ? openclawChecked : Infinity,
           ]);
