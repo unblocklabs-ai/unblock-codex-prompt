@@ -220,7 +220,9 @@ test("managed request assembly removes only reviewed additions and preserves per
     const delivery = request.additionalContext.openclaw_source_delivery.value;
     assert.match(delivery, mode === "automatic" ? /automatically delivered/ : /private.*message/);
     assert.match(delivery, /Commentary.*hidden/);
-    assert.doesNotMatch(delivery, /pending|then continue|final=false|Do not repeat/);
+    assert.match(delivery, /final=false/);
+    if (mode === "message_tool_only") assert.match(delivery, /final=true/);
+    assert.doesNotMatch(delivery, /pending|then continue|Do not repeat/);
     assert.equal(request.approvalPolicy, "never");
     assert.equal(request.sandboxPolicy.type, "danger-full-access");
     assert.equal(request.collaborationMode.mode, "default");
@@ -398,6 +400,7 @@ test("patched buildCodexThreadConfiguration selects GPT-6.3, GPT-6.2, or standar
   const light62Req = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6.2-sol", bootstrapContextMode: "lightweight", config: baseConfig }, opts);
   const light63Req = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6.3-astra", bootstrapContextMode: "lightweight", config: baseConfig }, opts);
   const overrideReq = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "gpt-6", config: baseConfig }, { ...opts, model: "gpt-6.3-astra" });
+  const emptyOptionModelReq = owner.buildCodexThreadConfiguration({ agentId: "main", modelId: "openai/gpt-6.3-astra", config: baseConfig }, { ...opts, model: "   " });
   const configFallbackReq = owner.buildCodexThreadConfiguration({
     agentId: "main",
     config: { ...baseConfig, agents: { list: [{ id: "main", model: { primary: "openai/gpt-6.3-astra" } }] } },
@@ -408,6 +411,7 @@ test("patched buildCodexThreadConfiguration selects GPT-6.3, GPT-6.2, or standar
   assert.equal(light62Req.baseInstructions, "GPT62 BASE");
   assert.equal(light63Req.baseInstructions, "GPT63 BASE");
   assert.match(overrideReq.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
+  assert.match(emptyOptionModelReq.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
   assert.match(configFallbackReq.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
 });
 

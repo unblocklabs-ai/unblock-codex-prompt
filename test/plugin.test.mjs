@@ -172,7 +172,7 @@ test("remote-only CLI sync installs both prompt replacements; refresh and restor
     registerCli({ program, config });
     await program.parseAsync(["node", "fixture", "codex-prompt", ...args]);
   };
-  t.mock.method(console, "log", () => {});
+  const logMock = t.mock.method(console, "log", () => {});
   const originalFetch = globalThis.fetch;
   t.after(() => { globalThis.fetch = originalFetch; });
   let remoteText = "REMOTE A\nKeep literal {{identity}}.";
@@ -194,6 +194,23 @@ test("remote-only CLI sync installs both prompt replacements; refresh and restor
   await run("sync", "--codex-plugin-dir", packageDir);
   const home = join(agentDir, "codex-home");
   const promptPath = join(home, "unblock-codex-prompt.md");
+  // Stale bridge detection: a receipt from an older plugin lacking/mismatching bridgeSha256 marks status unready until re-sync.
+  await run("status");
+  const healthy = JSON.parse(logMock.mock.calls.at(-1).arguments[0]);
+  assert.equal(healthy.ready, true);
+  assert.equal(healthy.adapter.bridgeCurrent, true);
+  const receiptPath = join(home, ".unblock-codex-prompt-adapter.json");
+  const originalReceipt = await readFile(receiptPath, "utf8");
+  const legacyReceipt = JSON.parse(originalReceipt);
+  delete legacyReceipt.bridgeSha256;
+  await writeFile(receiptPath, JSON.stringify(legacyReceipt, null, 2) + "\n");
+  await run("status");
+  const stale = JSON.parse(logMock.mock.calls.at(-1).arguments[0]);
+  assert.equal(stale.ready, false);
+  assert.equal(stale.adapter.bridgeCurrent, false);
+  assert.equal(stale.adapter.requiresSync, true);
+  assert.match(stale.error, /Installed Codex bridge differs from this plugin; run openclaw codex-prompt sync/);
+  await writeFile(receiptPath, originalReceipt);
   assert.equal(readPromptPointer(await readFile(join(home, "config.toml"), "utf8")), promptPath);
   const prompt = await readFile(promptPath, "utf8");
   // The base file carries the fleet policy; identity reaches Codex live, never through it.

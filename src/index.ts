@@ -7,7 +7,7 @@ import { applyClaudeRestore, claudeAdapterStatus, planClaudeRestore } from "./cl
 import { bootstrapMaxChars, buildClaudeSystemPrompt, bootstrapTotalMaxChars, includeBootstrap } from "./claude-prompt.js";
 import { fetchAndCompile } from "./compiler.js";
 import { managedTargetAgent } from "./managed-target.js";
-import { readClaudeManagedContext, readFrozenPolicy, readOpenClawManagedPolicy } from "./runtime.js";
+import { readClaudeManagedContext, readCodexBaseInstructions, readFrozenPolicy, readOpenClawManagedPolicy } from "./runtime.js";
 import { detectConfiguredRuntimes, isOpenClawEmbeddedTurn, runtimePolicyResolver } from "./runtimes.js";
 import { policyFetchers } from "./remote.js";
 import { parseClaudePolicy, parseOpenClawPolicy, parseStoredPolicy, readOptional } from "./manager.js";
@@ -122,7 +122,16 @@ async function status(config: OpenClawConfig) {
   let codexConfigError: string | undefined;
   if (runtimes.includes("codex")) try { resolveCodexHome(target, enrollment); } catch (cause) { codexConfigError = errorMessage(cause); }
   const disk = await promptStatus({ ...target, prompt: "" }, { skipCodexConfig: !!codexConfigError });
-  if (runtimes.includes("codex") && !codexConfigError) try { codexReady = disk.enrolled && readFrozenPolicy(target.agentDir, config) !== null && adapter.installed; } catch (cause) { error = errorMessage(cause); }
+  if (runtimes.includes("codex") && !codexConfigError) {
+    try {
+      const baseOk = readFrozenPolicy(target.agentDir, config) !== null && readCodexBaseInstructions(target.agentDir, config) !== null;
+      const staleBridge = adapter.installed && (!("bridgeCurrent" in adapter) || adapter.bridgeCurrent !== true);
+      if (staleBridge) error = "Installed Codex bridge differs from this plugin; run openclaw codex-prompt sync";
+      codexReady = disk.enrolled && baseOk && adapter.installed && !staleBridge;
+    } catch (cause) {
+      error = errorMessage(cause);
+    }
+  }
   // A 0.4 install patched OpenClaw core for Claude; any receipt it left is reported. An unreadable
   // receipt is reported too, and counts as a possible leftover until sync or restore resolves it.
   const legacyClaudeCore = await claudeAdapterStatus(target.agentDir)
@@ -181,6 +190,8 @@ export default definePluginEntry({
         }
         if (result.enrolled && result.codexConfigError) {
           ctx.logger.error(`${PLUGIN_ID}: Codex management is not effective: ${result.codexConfigError}`);
+        } else if (result.enrolled && codex && !result.ready && result.error) {
+          ctx.logger.error(`${PLUGIN_ID}: Codex management is not ready: ${result.error}`);
         }
         if (result.legacyClaudeCore?.state === "invalid") {
           ctx.logger.error(`${PLUGIN_ID}: the 0.4 Claude CLI core receipt is unreadable (${"error" in result.legacyClaudeCore ? result.legacyClaudeCore.error : "invalid"}); inspect it, then run openclaw codex-prompt sync or restore`);
@@ -206,9 +217,9 @@ export default definePluginEntry({
           // The oldest check among the enrolled runtimes' policies decides when the next refresh is due.
           const remote = result.remotePrompt;
           const codexChecked = remote && typeof remote === "object" && "checkedAt" in remote && typeof remote.checkedAt === "number" ? remote.checkedAt : 0;
-          const codexDefaultChecked = result.codexPolicies?.default?.checkedAt ?? codexChecked;
-          const codexGpt62Checked = result.codexPolicies?.["gpt-6.2"]?.checkedAt ?? codexChecked;
-          const codexGpt63Checked = result.codexPolicies?.["gpt-6.3"]?.checkedAt ?? codexChecked;
+          const codexDefaultChecked = result.codexPolicies?.default?.checkedAt ?? 0;
+          const codexGpt62Checked = result.codexPolicies?.["gpt-6.2"]?.checkedAt ?? 0;
+          const codexGpt63Checked = result.codexPolicies?.["gpt-6.3"]?.checkedAt ?? 0;
           const claudeChecked = result.claudePolicy?.checkedAt ?? 0;
           const openclawChecked = result.openclawPolicy?.checkedAt ?? 0;
           const checkedAt = Math.min(...[
@@ -222,6 +233,9 @@ export default definePluginEntry({
           stopCatalogRefresh = startCatalogRefresh(async () => {
             const refreshed = await refresh(target, true);
             ctx.logger.info(`${PLUGIN_ID}: daily refresh ${JSON.stringify(refreshed)}`);
+            if (refreshed.prompt && "codexGpt63Skipped" in refreshed.prompt && refreshed.prompt.codexGpt63Skipped) {
+              ctx.logger.warn(`${PLUGIN_ID}: codex-gpt-6.3 policy refresh skipped (Worker does not serve runtime=codex-gpt-6.3 yet); deploy the fleet-prompt Worker`);
+            }
           }, nextAt, (error, retryAt) => {
             const details = error instanceof AggregateError ? error.errors.map(failure => failure.message).join("; ") : "refresh failed";
             ctx.logger.error(`${PLUGIN_ID}: daily refresh incomplete: ${details}; failed components retain installed data; retry at ${new Date(retryAt).toISOString()} (in one hour)`);

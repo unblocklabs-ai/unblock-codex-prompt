@@ -29,6 +29,9 @@ test("remote config requires the bridge and credential-free HTTPS", () => {
   for (const promptUrl of [7, "http://localhost/prompt", "https://user:secret@example.com/prompt", `${url}#fragment`]) {
     assert.throws(() => parseConfig({ frozenContext: true, promptUrl }));
   }
+  // Pinned runtime params are tolerated in parseConfig so status/restore never brick on older configs,
+  // but rejected at fetch time before any network call.
+  assert.equal(parseConfig({ frozenContext: true, promptUrl: `${url}&runtime=codex-gpt-6.3` }).promptUrl, `${url}&runtime=codex-gpt-6.3`);
 });
 
 async function enrolledRemote() {
@@ -148,6 +151,10 @@ test("fetch preserves exact text and validates the bounded, unauthenticated resp
     return response();
   });
   assert.deepEqual(remote, { prompt: text, source: { url, revision: sha256(text) } });
+  for (const pinned of [`${url}&runtime=codex-gpt-6.3`, `${url}&runtime=claude`, `${url}&runtime=codex&runtime=codex`]) {
+    await assert.rejects(fetchPrompt(pinned, async () => assert.fail("must not fetch")), /non-default runtime/);
+  }
+  assert.equal((await fetchPrompt(`${url}&runtime=codex`, async () => response())).prompt, text);
   for (const [reply, error] of [
     [new Response("Unavailable", { status: 503 }), /HTTP 503/],
     [response("<html>login</html>", { "content-type": "text/html" }), /plain text/],

@@ -1,9 +1,9 @@
 import { validatePromptUrl } from "./config.js";
-import { sha256 } from "./manager.js";
+import { sha256, WORKER_RUNTIME_HINT } from "./manager.js";
 
 const MAX_BYTES = 256 * 1024;
 
-export const WORKER_RUNTIME_HINT = "deploy the fleet-prompt Worker with runtime support first";
+export { WORKER_RUNTIME_HINT };
 
 export type RemoteRuntime = "claude" | "codex-gpt-6.2" | "codex-gpt-6.3" | "openclaw";
 
@@ -16,6 +16,10 @@ export type RemoteRuntime = "claude" | "codex-gpt-6.2" | "codex-gpt-6.3" | "open
  */
 export async function fetchPrompt(url: string, request: typeof fetch = fetch, options: { runtime?: RemoteRuntime } = {}) {
   const target = validatePromptUrl(url);
+  const pinnedRuntimes = target.searchParams.getAll("runtime");
+  if (pinnedRuntimes.length > 1 || (pinnedRuntimes.length === 1 && pinnedRuntimes[0] !== "codex")) {
+    throw new Error("promptUrl must not pin a non-default runtime parameter; the plugin selects runtime per model and harness");
+  }
   if (options.runtime) target.searchParams.set("runtime", options.runtime);
   const response = await request(target, {
     redirect: "error",

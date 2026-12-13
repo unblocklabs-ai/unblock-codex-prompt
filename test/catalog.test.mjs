@@ -20,7 +20,10 @@ test("catalog cleanup preserves unrelated modes, permission policies and model m
   const expected = structuredClone(catalog);
   const messages = expected.models[0].model_messages;
   messages.multi_agent.mode.explicit = "";
-  messages.multi_agent.role = { root: "You are `/root`, the primary agent.", subagent: "You are a child agent. Your final response is delivered to your parent. Your task address identifies you." };
+  messages.multi_agent.role = {
+    root: "You are `/root`, the primary agent.",
+    subagent: "You are a child agent. Report only to your parent; your final response is delivered to your parent. Do not call send_message_to_user_async, request_user_input_async, or user-facing messaging tools unless your assignment explicitly names a delivery destination. Your task address identifies you.",
+  };
   messages.collaboration_modes = { default: "" };
   messages.permissions = { danger_full_access: "Native execution: filesystem unrestricted; network {{ network_access }}." };
   messages.approvals = { never: "Approval escalation unavailable; omit sandbox_permissions." };
@@ -35,7 +38,19 @@ test("catalog cleanup preserves unrelated modes, permission policies and model m
   assert.equal(patched.permissions.read_only, "READ");
   assert.equal(patched.approvals.on_request, "ASK");
   assert.equal(patched.approvals.unless_trusted, "TRUST");
-  for (const invalid of [{ models: [] }, { data: [] }, { models: [catalog.models[0], catalog.models[0]] }, { models: [{ slug: "missing" }] }, { models: [{ ...catalog.models[0], model_messages: { permissions: "invalid" } }] }]) assert.throws(() => patchCatalog(invalid));
+  // Codex 0.177+ moves instructions into model_messages.instructions_template and omits base_instructions.
+  const modernModel = { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "native template" } };
+  const modernPatched = patchCatalog({ models: [modernModel] }).models[0];
+  assert.equal(modernPatched.model_messages.instructions_template, "native template");
+  assert.equal(modernPatched.model_messages.multi_agent.mode.explicit, "");
+  for (const invalid of [
+    { models: [] },
+    { data: [] },
+    { models: [catalog.models[0], catalog.models[0]] },
+    { models: [{ slug: "missing" }] },
+    { models: [{ slug: "no-instructions", supported_reasoning_levels: [], model_messages: {} }] },
+    { models: [{ ...catalog.models[0], model_messages: { permissions: "invalid" } }] },
+  ]) assert.throws(() => patchCatalog(invalid));
 });
 
 test("refresh overwrites manual generated-file edits from fresh source; failure retains the last good copy", async () => {

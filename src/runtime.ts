@@ -5,7 +5,7 @@ import { readPromptPointer } from "./toml.js";
 import { isCodexPolicyBoundary, parseClaudePolicy, parseEnrollment, parseOpenClawPolicy, parseStoredPolicy } from "./manager.js";
 import { assertDedicatedCodexHome, configuredCodexHome } from "./codex-home.js";
 import { managedTargetAgent } from "./managed-target.js";
-import { classifyCodexModel, configuredCodexModelFamily, parseCodexModelFamily, type CodexModelFamily } from "./model-family.js";
+import { classifyCodexModel, parseCodexModelFamily, primaryConfiguredModel, type CodexModelFamily } from "./model-family.js";
 export { normalizeOpenClawAdditions, normalizeOpenClawTurnContext } from "./context.js";
 
 function readPrivate(path: string) {
@@ -79,10 +79,11 @@ export function readCodexBaseInstructions(agentDir: string, config?: unknown, co
   const snapshot = readCodexSnapshot(agentDir, config);
   if (!snapshot) return null;
   const { bundle, prompt } = snapshot;
+  const configuredPrimary = config !== undefined ? primaryConfiguredModel(config, managedTargetAgent(config) ?? "main") : undefined;
   const family: CodexModelFamily = typeof modelId === "string" && modelId.trim()
     ? classifyCodexModel(modelId)
-    : config !== undefined
-      ? configuredCodexModelFamily(config, managedTargetAgent(config) ?? "main")
+    : configuredPrimary !== undefined
+      ? classifyCodexModel(configuredPrimary)
       : parseCodexModelFamily("codexPrimaryFamily" in bundle ? bundle.codexPrimaryFamily : undefined);
   const hasSplitCodex = ("codexGpt63Policy" in bundle && bundle.codexGpt63Policy !== undefined) ||
     ("codexGpt62Policy" in bundle && bundle.codexGpt62Policy !== undefined) ||

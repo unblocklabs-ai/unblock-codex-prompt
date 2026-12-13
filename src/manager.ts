@@ -6,6 +6,7 @@ import { parseCodexModelFamily, type CodexModelFamily } from "./model-family.js"
 import { readPromptPointer, setPromptPointer } from "./toml.js";
 
 export const RUNTIMES = ["codex", "claude-cli", "openclaw"] as const;
+export const WORKER_RUNTIME_HINT = "deploy the fleet-prompt Worker with runtime support first";
 export type ManagedRuntime = typeof RUNTIMES[number];
 /** previousPointer is Codex's original model_instructions_file; unused by non-Codex enrollment. */
 export type Enrollment = { active: boolean; previousPointer: string | null; runtimes: ManagedRuntime[]; codexHome?: string };
@@ -369,10 +370,24 @@ export async function refreshSharedPrompt(agentDir: string,
     if (codex && !isCodexPolicyBoundary(s.prompt, boundary)) {
       throw new Error("Frozen context boundary is ambiguous; run codex-prompt sync");
     }
+    const primaryFamily: CodexModelFamily = options.primaryFamily ?? parseCodexModelFamily(bundle.codexPrimaryFamily);
+    let codexGpt63Skipped = false;
+    const fetchGpt63 = async () => {
+      if (!codex || !fetchers.codexGpt63) return undefined;
+      try {
+        return await fetchers.codexGpt63();
+      } catch (error) {
+        if (primaryFamily !== "gpt-6.3" && error instanceof Error && error.message.includes(WORKER_RUNTIME_HINT)) {
+          codexGpt63Skipped = true;
+          return undefined;
+        }
+        throw error;
+      }
+    };
     const [codexRemote, codexGpt62Remote, codexGpt63Remote, claudeRemote, openclawRemote] = await Promise.all([
       codex ? fetchers.codex?.() : undefined,
       codex ? fetchers.codexGpt62?.() : undefined,
-      codex ? fetchers.codexGpt63?.() : undefined,
+      fetchGpt63(),
       claude ? fetchers.claude?.() : undefined,
       openclaw ? fetchers.openclaw?.() : undefined,
     ]);
@@ -381,7 +396,6 @@ export async function refreshSharedPrompt(agentDir: string,
       if (remote && (!remote.prompt.trim() || remote.source.revision !== sha256(remote.prompt))) throw new Error("Invalid shared prompt revision");
     }
     if ((codex && await readOptional(s.files.config) !== s.config) || await readOptional(s.files.state) !== s.state) throw new Error("Enrollment or configuration changed during refresh");
-    const primaryFamily: CodexModelFamily = options.primaryFamily ?? parseCodexModelFamily(bundle.codexPrimaryFamily);
     const fileRemote = codexRemote
       ? (primaryFamily === "gpt-6.3" && codexGpt63Remote
         ? codexGpt63Remote
@@ -423,6 +437,7 @@ export async function refreshSharedPrompt(agentDir: string,
       ...fileRemote ? { revision: fileRemote.source.revision, nextCodexTurn: codexChanged } : {},
       ...codexGpt62Remote ? { codexGpt62Revision: codexGpt62Remote.source.revision } : {},
       ...codexGpt63Remote ? { codexGpt63Revision: codexGpt63Remote.source.revision } : {},
+      ...codexGpt63Skipped ? { codexGpt63Skipped: true } : {},
       ...claudeRemote ? { claudeRevision: claudeRemote.source.revision, nextClaudeProcess: claudeChanged } : {},
       ...openclawRemote ? { openclawRevision: openclawRemote.source.revision, nextOpenClawTurn: openclawChanged } : {} };
   });

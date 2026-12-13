@@ -63,7 +63,7 @@ const SESSION_PROJECT_CONTEXT_HASHES = {
 type AdapterLayout = "refreshable" | "splitPersona" | "basePlacement" | "sessionProject";
 type AdapterFunction = { node: FunctionDeclaration; bundle: number };
 /** packageVersion (recorded since 0.4) lets restore tell an updater's replacement from a foreign edit. */
-type Receipt = ({ schema: 1; packageDir: string } & PatchedFile) | { schema: 2; packageDir: string; packageVersion?: string; files: PatchedFile[] };
+type Receipt = ({ schema: 1; packageDir: string } & PatchedFile) | { schema: 2; packageDir: string; packageVersion?: string; bridgeSha256?: string; files: PatchedFile[] };
 function receiptPath(agentDir: string) { return join(agentDir, "codex-home", ".unblock-codex-prompt-adapter.json"); }
 function receiptFiles(receipt: Receipt): PatchedFile[] {
   if (receipt.schema === 2) return receipt.files;
@@ -96,7 +96,11 @@ function parseReceipt(source: string): Receipt {
   if (new Set(files.map(file => basename(file.path))).size !== files.length) throw new Error("Invalid adapter receipt");
   const packageVersion = "packageVersion" in value ? value.packageVersion : undefined;
   if (packageVersion !== undefined && typeof packageVersion !== "string") throw new Error("Invalid adapter receipt");
-  return value.schema === 1 ? { schema: 1, packageDir, ...files[0]! } : { schema: 2, packageDir, ...packageVersion ? { packageVersion } : {}, files };
+  const bridgeSha256 = "bridgeSha256" in value ? value.bridgeSha256 : undefined;
+  if (bridgeSha256 !== undefined && (typeof bridgeSha256 !== "string" || !HASH.test(bridgeSha256))) throw new Error("Invalid adapter receipt");
+  return value.schema === 1
+    ? { schema: 1, packageDir, ...files[0]! }
+    : { schema: 2, packageDir, ...packageVersion ? { packageVersion } : {}, ...bridgeSha256 ? { bridgeSha256 } : {}, files };
 }
 export async function readReceipt(agentDir: string) {
   const source = await readOptional(receiptPath(agentDir));
@@ -162,7 +166,7 @@ function unblockRelay(params, part, text) {
 }
 function unblockBaseInstructions(params, options) {
   if (!unblockManagedTarget(params)) return null;
-  const modelId = options?.model ?? params.modelId ?? params.model?.id;
+  const modelId = [options?.model, params.modelId, params.model?.id].find(value => typeof value === "string" && value.trim());
   return unblockLoadBridge().readCodexBaseInstructions(${JSON.stringify(agentDir)}, params.config, params.bootstrapContextMode, modelId);
 }
 ${managedTargetSource({ name: "unblockManagedTarget", agentId, targetChanged: "Frozen bridge target changed; restore and reinstall the adapter" })}function unblockFrozenPolicy(params) {
@@ -170,6 +174,12 @@ ${managedTargetSource({ name: "unblockManagedTarget", agentId, targetChanged: "F
   return unblockLoadBridge().readFrozenPolicy(${JSON.stringify(agentDir)}, params.config);
 }
 `;
+}
+
+const BRIDGE_WRAPPER_REVISION = 2;
+
+export function currentBridgeSha256() {
+  return sha256(`wrapper-v${BRIDGE_WRAPPER_REVISION}\n${bridgePrefix("", "")}`);
 }
 
 export function patchAdapterSources(sources: string[], agentDir: string, agentId: string) {
@@ -475,7 +485,7 @@ export async function prepareAdapter(agentDir: string, agentId: string, supplied
   const patches = patchAdapterSources(originals, agentDir, agentId);
   const { files, entries: receiptEntries, previousReceipt, staleBackups } =
     patch.finish(new Map(paths.flatMap((path, index) => patches[index] === originals[index] ? [] : [[path, patches[index]!] as const])));
-  const receipt = { schema: 2 as const, packageDir, packageVersion: version, files: receiptEntries };
+  const receipt = { schema: 2 as const, packageDir, packageVersion: version, bridgeSha256: currentBridgeSha256(), files: receiptEntries };
   return { files, receipt, previousReceipt, staleBackups };
 }
 
@@ -486,8 +496,13 @@ export async function installAdapter(agentDir: string, plan: Awaited<ReturnType<
 export async function adapterStatus(agentDir: string) {
   const status = await patchedFilesStatus(codexFiles(agentDir));
   if (!status) return { installed: false, state: "absent" as const };
+  const receipt = await readReceipt(agentDir);
+  const bridgeSha256 = receipt?.schema === 2 ? receipt.bridgeSha256 : undefined;
+  const bridgeCurrent = bridgeSha256 === currentBridgeSha256();
+  const staleBridge = status.installed && !bridgeCurrent;
   return { installed: status.installed, state: status.state, path: status.paths[0]!, paths: status.paths, packageDir: status.recorded.root,
-    ...status.recorded.version ? { packageVersion: status.recorded.version } : {}, minimumVersion: MINIMUM_OPENCLAW };
+    ...status.recorded.version ? { packageVersion: status.recorded.version } : {},
+    ...bridgeSha256 ? { bridgeSha256 } : {}, bridgeCurrent, ...staleBridge ? { requiresSync: true } : {}, minimumVersion: MINIMUM_OPENCLAW };
 }
 
 /** Validates every recorded file before any write; empty unless this adapter's bytes are installed. */

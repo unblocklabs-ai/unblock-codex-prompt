@@ -1,7 +1,7 @@
 # Unblock Codex Prompt
 
 A small, explicit prompt-management bridge for dedicated OpenClaw Mac agents.
-**Version 0.7.1.** The bridge supports OpenClaw/Codex 2026.10.5 and newer
+**Version 0.8.3.** The bridge supports OpenClaw/Codex 2026.10.5 and newer
 stable releases with a reviewed context-assembly layout, and agents running
 through the Claude CLI backend, whose whole system prompt it replaces through
 OpenClaw's public `before_prompt_build` hook without patching OpenClaw core.
@@ -11,8 +11,10 @@ See [Claude CLI agents](#claude-cli-agents).
 
 - Required `promptUrl`: the shared policy compiled from Fleet Prompt's dev/prod
   sections and served by Cloudflare. It is the only shared-policy source; the plugin
-  selects the artifact per runtime and Codex model family (Codex non-6.2: as
-  configured; Codex GPT-6.2*: `runtime=codex-gpt-6.2`; Claude: `runtime=claude`).
+  selects the artifact per runtime and Codex model family (standard Codex: as
+  configured; Codex GPT-6.2*: `runtime=codex-gpt-6.2`; Codex GPT-6.3+:
+  `runtime=codex-gpt-6.3`; Claude: `runtime=claude`; OpenClaw embedded harness:
+  `runtime=openclaw`). Do not pin a non-default `runtime` query parameter in `promptUrl`.
 - Each agent's memory reference (not memory bodies).
 
 **Identity and workspace files are live.** `SOUL.md`, `IDENTITY.md`, `USER.md`
@@ -29,16 +31,21 @@ developer instructions (see below); Claude gets it through OpenClaw's native
 `openclaw-skills` Claude plugin mount. When OpenClaw mounts no such plugin it lists
 skills in its system prompt instead, and that list is dropped with the rest of that prompt.
 
-**The fleet policy is live too.** On Codex, `sync` and daily refresh fetch both
-the standard Codex policy (as configured) and the GPT-6.2 Codex policy
-(`runtime=codex-gpt-6.2`), writing whichever matches the agent's primary model in
-`openclaw.json` into the generated file (`model_instructions_file`) and storing both
-in the verified sync receipt. The patched adapter inspects each session's active
-`modelId` (falling back to `openclaw.json`'s primary model) and sends the matching
-policy as each thread's `baseInstructions` when OpenClaw starts or resumes it (only
-the policy prefix on lightweight turns), so `gpt-6.2*` sessions and non-6.2 GPT
-sessions automatically receive their tailored prompts—including across model switches
-and fallbacks without re-syncing.
+**The fleet policy is live too.** On Codex, `sync` and daily refresh fetch the
+standard Codex policy (as configured), the GPT-6.2 Codex policy
+(`runtime=codex-gpt-6.2`), and the GPT-6.3+ Codex policy (`runtime=codex-gpt-6.3`),
+writing whichever matches the agent's primary model in `openclaw.json` into the
+generated file (`model_instructions_file`) and storing all three in the verified
+sync receipt. The patched adapter inspects each session's active `modelId`
+(falling back to `openclaw.json`'s primary model, then the bundle's recorded primary)
+and sends the matching policy as each thread's `baseInstructions` when OpenClaw
+starts or resumes it (only the policy prefix on lightweight turns), so `gpt-6.3+`,
+`gpt-6.2*`, and older GPT sessions automatically receive their tailored
+prompts—including across model switches and fallbacks without re-syncing.
+Because the bridge code is embedded into `@openclaw/codex/dist` at `sync` time,
+re-run `openclaw codex-prompt sync` after upgrading this plugin; `status` checks
+the installed `bridgeSha256` and reports `ready: false` (`requiresSync: true`)
+until the bridge is updated.
 Codex reads base instructions per session, not from
 history, and OpenClaw fingerprints these requests, so a refreshed revision or model
 switch resumes an existing thread on its next turn with the new base: no duplicate
@@ -144,11 +151,12 @@ control/side-question operations keep upstream behavior.
 requires the Worker to confirm it in `X-Prompt-Runtime`. The policy wording lives in
 the Fleet Prompt sections, not in this package.
 
-**Deploy order.** Deploy the fleet-prompt Worker with runtime support **before**
-enrolling any Claude agent. A Worker without it answers `runtime=claude` with HTTP 400:
-sync then writes nothing and tells you to deploy the Worker, and a daily refresh keeps
-the installed policy and retries hourly. Codex-only nodes never send `runtime` and do
-not depend on the Worker deploy.
+**Deploy order.** Deploy the fleet-prompt Worker with `codex-gpt-6.2`, `codex-gpt-6.3`,
+`claude`, and `openclaw` runtime support **before** syncing upgraded nodes (verify with
+`curl -sI "<promptUrl>&runtime=codex-gpt-6.3" | grep -i x-prompt-runtime`). A Worker
+without the requested runtime answers with HTTP 400: `sync` writes nothing and tells you
+to deploy the Worker, and after upgrading this plugin on a Codex node, run
+`openclaw codex-prompt sync` and restart the Gateway so the embedded bridge updates too.
 
 ### How it works
 

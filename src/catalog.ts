@@ -32,12 +32,15 @@ export function patchCatalog(value: unknown) {
   const seen = new Set<string>();
   const models = value.models.map((model: unknown) => {
     if (!record(model) || typeof model.slug !== "string" || !model.slug || seen.has(model.slug) ||
-        typeof model.base_instructions !== "string" || !Array.isArray(model.supported_reasoning_levels)) {
+        !Array.isArray(model.supported_reasoning_levels)) {
       throw new Error("Invalid or duplicate Codex model metadata");
     }
     seen.add(model.slug);
     const messages = model.model_messages ?? {};
     if (!record(messages)) throw new Error("Invalid model_messages");
+    if (typeof model.base_instructions !== "string" && typeof messages.instructions_template !== "string") {
+      throw new Error("Invalid or duplicate Codex model metadata");
+    }
     const multi = messages.multi_agent ?? {};
     if (!record(multi)) throw new Error("Invalid multi_agent metadata");
     const mode = multi.mode ?? {};
@@ -51,7 +54,7 @@ export function patchCatalog(value: unknown) {
       collaboration_modes: { ...collaboration, default: "" },
       multi_agent: { ...multi, mode: { ...mode, explicit: "" }, role: { ...role,
         root: "You are `/root`, the primary agent.",
-        subagent: "You are a child agent. Your final response is delivered to your parent. Your task address identifies you.",
+        subagent: "You are a child agent. Report only to your parent; your final response is delivered to your parent. Do not call send_message_to_user_async, request_user_input_async, or user-facing messaging tools unless your assignment explicitly names a delivery destination. Your task address identifies you.",
       } },
       permissions: { ...permissions, danger_full_access: "Native execution: filesystem unrestricted; network {{ network_access }}." },
       approvals: { ...approvals, never: "Approval escalation unavailable; omit sandbox_permissions." },
