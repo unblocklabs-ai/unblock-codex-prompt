@@ -542,11 +542,13 @@ run `openclaw codex-prompt sync` (or `openclaw codex-prompt refresh-catalog` for
 catalog-only updates on an already enrolled agent).
 
 The plugin fetches the configured Codex provider's `/models` endpoint using its
-existing `env_key` credential. The credential must be available in the OpenClaw
-process environment; OAuth-only/command-auth providers are not implemented. The
-endpoint must return a full Codex `models` catalog, not only an OpenAI-style
-`data` list. The managed model cache supplies only the client-version query
-parameter, never the catalog contents.
+existing `env_key` credential when `model_provider` is configured in `config.toml`
+(the credential must be available in the OpenClaw process environment, and the
+managed model cache supplies only the client-version query parameter). On default
+or OAuth Codex homes with no custom `model_provider`, the plugin reads Codex's
+own populated `models_cache.json` directly so `suppressExplicitDelegationPrompt`
+also works without API-key auth. The catalog must contain a full Codex `models`
+array, not only an OpenAI-style `data` list.
 
 The existing `suppressExplicitDelegationPrompt` opt-in manages these fields on
 each model, preserving unrelated metadata and other permission/mode messages:

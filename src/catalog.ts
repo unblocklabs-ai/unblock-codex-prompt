@@ -63,11 +63,19 @@ export function patchCatalog(value: unknown) {
   return { ...value, models };
 }
 
-/** Use the configured provider, not the override file or its refreshable cache. */
+/**
+ * Use the configured custom provider when present (never the generated override file); on
+ * default/OAuth Codex homes without a custom `model_provider`, read Codex's own managed
+ * `models_cache.json` catalog so `suppressExplicitDelegationPrompt` works without API-key auth.
+ */
 export async function fetchUpstreamCatalog(agentDir: string, configText: string, request: typeof fetch = fetch) {
   let config: unknown;
   try { config = getStaticTOMLValue(parseTOML(configText)); } catch { throw new Error("Invalid Codex TOML"); }
-  if (!record(config) || typeof config.model_provider !== "string" || !record(config.model_providers)) throw new Error("Catalog refresh requires an explicit Codex provider");
+  const cached: unknown = JSON.parse(await readOptional(join(await recordedCodexHome(agentDir), "models_cache.json")) ?? "null");
+  if (!record(config) || typeof config.model_provider !== "string" || !record(config.model_providers)) {
+    if (record(cached) && Array.isArray(cached.models) && cached.models.length > 0) return cached;
+    throw new Error("Catalog refresh requires an explicit Codex provider or a populated models_cache.json");
+  }
   const provider = config.model_providers[config.model_provider];
   if (!record(provider) || typeof provider.base_url !== "string" || typeof provider.env_key !== "string") {
     throw new Error("Catalog refresh requires a provider base_url and existing env_key credential");
@@ -77,7 +85,6 @@ export async function fetchUpstreamCatalog(agentDir: string, configText: string,
   if (!token) throw new Error("Configured catalog provider credential is unavailable in the plugin environment");
   const url = new URL(provider.base_url.replace(/\/$/u, "") + "/models");
   if (!["http:", "https:"].includes(url.protocol) || url.username || url.password || url.hash || url.search) throw new Error("Unsupported catalog provider URL");
-  const cached: unknown = JSON.parse(await readOptional(join(await recordedCodexHome(agentDir), "models_cache.json")) ?? "null");
   if (!record(cached) || typeof cached.client_version !== "string" || !/^\d+\.\d+\.\d+$/u.test(cached.client_version)) throw new Error("Managed Codex client version missing from its model cache");
   url.searchParams.set("client_version", cached.client_version);
   let response: Response;

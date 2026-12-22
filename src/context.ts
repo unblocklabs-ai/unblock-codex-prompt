@@ -63,7 +63,7 @@ export function normalizeOpenClawAdditions(text: string | undefined): string | u
   });
   return text.split(/(```[^]*?```)/gu).map((part, index) => {
     if (index % 2) return part;
-    for (const removed of REMOVED) part = part.replaceAll(removed, "");
+    for (const removed of REMOVED) part = part.replaceAll(" " + removed, "").replaceAll(removed, "");
     for (const [before, after] of REPLACEMENTS) part = part.replaceAll(before, after);
     // Exact, complete generated blocks only; unfamiliar additions survive.
     return part.split("\n\n").map(compactExec).join("\n\n");

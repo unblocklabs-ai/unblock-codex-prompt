@@ -2,6 +2,7 @@
 // exceptions can contain credentials, configuration, or remote response bodies.
 const SAFE_CAUSES = new Set([
   "Catalog refresh requires an explicit Codex provider",
+  "Catalog refresh requires an explicit Codex provider or a populated models_cache.json",
   "Catalog refresh requires a provider base_url and existing env_key credential",
   "Configured catalog provider credential is unavailable in the plugin environment",
   "Managed Codex client version missing from its model cache",

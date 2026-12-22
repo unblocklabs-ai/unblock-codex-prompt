@@ -110,6 +110,22 @@ test("source fetch uses provider auth and client version, never the generated ov
   } finally { delete process.env.UNBLOCK_CATALOG_FIXTURE_KEY; }
 });
 
+test("default/OAuth Codex homes without model_provider use populated models_cache.json and fail closed when absent", async () => {
+  const { agentDir, home } = await fixture();
+  await assert.rejects(fetchUpstreamCatalog(agentDir, ""), /Catalog refresh requires an explicit Codex provider/);
+  await writeFile(join(home, "models_cache.json"), JSON.stringify({ client_version: "0.177.3", models: [] }));
+  await assert.rejects(fetchUpstreamCatalog(agentDir, ""), /Catalog refresh requires an explicit Codex provider/);
+  const oauthCache = { client_version: "0.177.3", models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "native template", multi_agent: { role: { root: "r" }, mode: null } } }] };
+  await writeFile(join(home, "models_cache.json"), JSON.stringify(oauthCache));
+  const fetched = await fetchUpstreamCatalog(agentDir, "");
+  assert.deepEqual(fetched, oauthCache);
+  const res = await refreshCatalog(agentDir, { now: 3000 });
+  assert.equal(res.changed, true);
+  assert.equal(res.modelCount, 1);
+  const written = JSON.parse(await readFile(join(home, "unblock-codex-models.json"), "utf8"));
+  assert.equal(written.models[0].model_messages.multi_agent.mode.explicit, "");
+});
+
 test("daily timer catches up on startup, retries failures hourly and stops cleanly", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
   let calls = 0;

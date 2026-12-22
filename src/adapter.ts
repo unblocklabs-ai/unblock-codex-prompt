@@ -176,7 +176,7 @@ ${managedTargetSource({ name: "unblockManagedTarget", agentId, targetChanged: "F
 `;
 }
 
-const BRIDGE_WRAPPER_REVISION = 2;
+const BRIDGE_WRAPPER_REVISION = 3;
 
 export function currentBridgeSha256() {
   return sha256(`wrapper-v${BRIDGE_WRAPPER_REVISION}\n${bridgePrefix("", "")}`);
@@ -288,6 +288,25 @@ function patchRefreshableAdapter(sources: string[], find: (name: string) => Adap
     { bundle: workspace.bundle, start: workspace.node.start, end: workspace.node.end, text: wrapper + originalWorkspace },
     { bundle: thread.bundle, start: thread.node.start, end: thread.node.end, text: threadWrapper + originalThread },
   ];
+  if (splitPersona) {
+    const split = find("splitCodexExtraSystemPrompt");
+    const originalSplit = sources[split.bundle]!.slice(split.node.start, split.node.end)
+      .replace("function splitCodexExtraSystemPrompt(", "function unblockOriginalSplitCodexExtraSystemPrompt(");
+    // 2026.11.5+ splits turn-scoped Slack/conversation additions into `.turn`, which upstream
+    // re-appends outside buildDeveloperInstructions (and in buildCodexConversationTurnInstructions).
+    // Normalize `.turn` at the split boundary so managed runs never bypass context normalization.
+    const splitWrapper = `function splitCodexExtraSystemPrompt(params) {
+  const split = unblockOriginalSplitCodexExtraSystemPrompt(params);
+  if (unblockFrozenPolicy(params) === null) return split;
+  const turn = split.turn !== undefined ? unblockNormalizeAdditions(split.turn) : undefined;
+  return {
+    ...split,
+    turn: turn && turn.trim() ? turn : undefined,
+  };
+}
+`;
+    edits.push({ bundle: split.bundle, start: split.node.start, end: split.node.end, text: splitWrapper + originalSplit });
+  }
   if (basePlacement) {
     const resolveBase = find("resolveCodexOpenClawBaseInstructions");
     const originalResolveBase = sources[resolveBase.bundle]!.slice(resolveBase.node.start, resolveBase.node.end)
