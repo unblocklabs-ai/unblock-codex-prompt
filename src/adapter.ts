@@ -60,7 +60,19 @@ const SESSION_PROJECT_CONTEXT_HASHES = {
   buildCodexParentLocalInstructions: "ac921f30a232b3f611f98561039079d0fc9d130c0a31389405d7e6b411771d88",
   refreshCodexThreadInstructions: "18ed2cd3252002fdda5ab816d0e9d56873eb99556a33866b19ab1a4ee57b2bf4",
 };
-type AdapterLayout = "refreshable" | "splitPersona" | "basePlacement" | "sessionProject";
+// 2026.12.13 splits personalPersonaInstructions cleanly from sharedPersonaInstructions,
+// simplifies buildCodexParentLocalInstructions, propagates model_verbosity in thread config,
+// and trims native spawn_agent boilerplate from buildDeveloperInstructions.
+const PERSONAL_PERSONA_CONTEXT_HASHES = {
+  ...SESSION_PROJECT_CONTEXT_HASHES,
+  buildDeveloperInstructions: "6c16bb08a7e6a5feb5f259db34a177a1935ef047debc0651f5214df2bc9235e9",
+  buildCodexWorkspaceBootstrapContext: "f8402236308c51b2e90cc9a688b4d5ac1d996dacba5835d422a14db1448a65c1",
+  prepareCodexAttemptContext: "70ff8cec187e88b79238f13b44d0ebbe07b3f873746581b2b07ca422c3a8cd28",
+  buildCodexParentLocalInstructions: "7e0ff5f41ea6c1cee8b30f90fa9f94a76a8f87628d8183ef2be6fffa51a502e4",
+  buildCodexThreadConfiguration: "8b5d3b1ddcb6a55675b20582ef4481c9ef77f305ac4218088122d1b9a5ea7b48",
+  refreshCodexThreadInstructions: "ee7eb6fcf3b17a91d78531a8b29aed7526550ecdf50e054fba83750fd1122004",
+};
+type AdapterLayout = "refreshable" | "splitPersona" | "basePlacement" | "sessionProject" | "personalPersona";
 type AdapterFunction = { node: FunctionDeclaration; bundle: number };
 /** packageVersion (recorded since 0.4) lets restore tell an updater's replacement from a foreign edit. */
 type Receipt = ({ schema: 1; packageDir: string } & PatchedFile) | { schema: 2; packageDir: string; packageVersion?: string; bridgeSha256?: string; files: PatchedFile[] };
@@ -198,28 +210,33 @@ export function patchAdapterSources(sources: string[], agentDir: string, agentId
   }
   const workspace = find("buildCodexWorkspaceBootstrapContext");
   const workspaceHash = sha256(sources[workspace.bundle]!.slice(workspace.node.start, workspace.node.end));
-  const layout: AdapterLayout = workspaceHash === SESSION_PROJECT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
-    ? "sessionProject"
-    : workspaceHash === BASE_PLACEMENT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
-      ? "basePlacement"
-      : workspaceHash === SPLIT_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
-        ? "splitPersona"
-        : "refreshable";
+  const layout: AdapterLayout = workspaceHash === PERSONAL_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+    ? "personalPersona"
+    : workspaceHash === SESSION_PROJECT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+      ? "sessionProject"
+      : workspaceHash === BASE_PLACEMENT_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+        ? "basePlacement"
+        : workspaceHash === SPLIT_PERSONA_CONTEXT_HASHES.buildCodexWorkspaceBootstrapContext
+          ? "splitPersona"
+          : "refreshable";
   const prefix = bridgePrefix(agentDir, agentId);
   return patchOperationalAdapter(patchRefreshableAdapter(sources, find, prefix, layout), prefix, layout);
 }
 
 function patchRefreshableAdapter(sources: string[], find: (name: string) => AdapterFunction, prefix: string, layout: AdapterLayout) {
   const splitPersona = layout !== "refreshable";
-  const sessionProject = layout === "sessionProject";
+  const personalPersona = layout === "personalPersona";
+  const sessionProject = layout === "sessionProject" || personalPersona;
   const basePlacement = layout === "basePlacement" || sessionProject;
-  const expectedHashes = sessionProject
-    ? SESSION_PROJECT_CONTEXT_HASHES
-    : basePlacement
-      ? BASE_PLACEMENT_CONTEXT_HASHES
-      : splitPersona
-        ? SPLIT_PERSONA_CONTEXT_HASHES
-        : REFRESHABLE_CONTEXT_HASHES;
+  const expectedHashes = personalPersona
+    ? PERSONAL_PERSONA_CONTEXT_HASHES
+    : sessionProject
+      ? SESSION_PROJECT_CONTEXT_HASHES
+      : basePlacement
+        ? BASE_PLACEMENT_CONTEXT_HASHES
+        : splitPersona
+          ? SPLIT_PERSONA_CONTEXT_HASHES
+          : REFRESHABLE_CONTEXT_HASHES;
   for (const [name, expected] of Object.entries(expectedHashes)) {
     const { node, bundle } = find(name);
     if (sha256(sources[bundle]!.slice(node.start, node.end)) !== expected) {
@@ -273,11 +290,13 @@ function patchRefreshableAdapter(sources: string[], find: (name: string) => Adap
   // OpenClaw skips bootstrap files, but can still carry cached workspace instructions.
   if (params.params.bootstrapContextMode === "lightweight") return { ...context,
     threadDeveloperInstructionFiles: [], threadDeveloperInstructions: undefined, promptContext: undefined,
-    personaInstructions: undefined, sharedPersonaInstructions: undefined, memoryInstructions: undefined${sessionProject ? ", sessionProjectGuidance: undefined" : ""} };
+    personaInstructions: undefined, sharedPersonaInstructions: undefined${personalPersona ? ", personalPersonaInstructions: undefined" : ""}, memoryInstructions: undefined${sessionProject ? ", sessionProjectGuidance: undefined" : ""} };
   unblockRelay(params.params, "persona", context.${splitPersona ? "sharedPersonaInstructions" : "personaInstructions"});
-  ${splitPersona ? `const personal = context.personaFiles?.filter(file => file.personalUser === true) ?? [];
+  ${personalPersona
+    ? "return { ...context, sharedPersonaInstructions: undefined, memoryInstructions: undefined };"
+    : `${splitPersona ? `const personal = context.personaFiles?.filter(file => file.personalUser === true) ?? [];
   const personaInstructions = personal.length ? ["## Personal USER.md (current request only)", ...personal.map(file => "### " + file.path + "\\n\\n" + file.content)].join("\\n\\n") : undefined;` : "const personaInstructions = undefined;"}
-  return { ...context, personaInstructions, sharedPersonaInstructions: undefined, memoryInstructions: undefined };
+  return { ...context, personaInstructions, sharedPersonaInstructions: undefined, memoryInstructions: undefined };`}
 }
 `;
   const additions = splitPersona ? "options.omitConversationTurnContext ? splitCodexExtraSystemPrompt(params).persistent : params.extraSystemPrompt" : "params.extraSystemPrompt";
@@ -352,7 +371,8 @@ const OPERATIONAL_HASHES = {
 
 function patchOperationalAdapter(sources: string[], prefix: string, layout: AdapterLayout) {
   const splitPersona = layout !== "refreshable";
-  const sessionProject = layout === "sessionProject";
+  const personalPersona = layout === "personalPersona";
+  const sessionProject = layout === "sessionProject" || personalPersona;
   const basePlacement = layout === "basePlacement" || sessionProject;
   const functionsByBundle = sources.map(source => parse(source, { ecmaVersion: "latest", sourceType: "module" }).body
     .filter(node => node.type === "FunctionDeclaration"));
@@ -362,7 +382,11 @@ function patchOperationalAdapter(sources: string[], prefix: string, layout: Adap
     resumeExistingCodexThread: "3632b8872027a4aaed62ba1eb8a9f9f45a6b5b72d78e49fddc4dca06d44ec042",
     refreshCodexThreadPolicy: "1d4b982cf47ec9ea6f09a6d90d3fe1b53a43f7d50cb4fcb719911de94dec7ff7",
   };
-  const hashes = sessionProject ? { ...basePlacementHashes,
+  const hashes = personalPersona ? { ...basePlacementHashes,
+    buildTurnStartParams: "0fb6cb1707115fdaf5fe85c85d1cfbfcc25d8849d3d873df073a4c9ba22ec421",
+    buildCodexTemporalAdditionalContext: "d1549f4b30e082b667171f2e9d6ba2b127beb72db6403055e2e3a4aa2b387af8",
+    resumeExistingCodexThread: "86358e99818f8b8f3dfd619f75a492f9ed69e96d7d3aa2ba4826eae8a7b73626",
+  } : sessionProject ? { ...basePlacementHashes,
     resumeExistingCodexThread: "584dd8afd87c04b1433aa7306bfd85379654557e20cda815e641a83283be8f6c",
   } : basePlacement ? basePlacementHashes : splitPersona ? { ...OPERATIONAL_HASHES,
     buildTurnStartParams: "734558ecc9adf1193ea338a848d032140a36a5a64cc4f8461a988b7c02771e1a",

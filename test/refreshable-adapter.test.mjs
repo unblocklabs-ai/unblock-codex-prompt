@@ -726,3 +726,146 @@ test("2026.12.5 session-project layout preserves sessionProjectGuidance, compact
   await restoreAdapter(installAgentDir);
   assert.deepEqual(await Promise.all(spNames.map(name => readFile(join(newPkgDir, "dist", ".setup", name), "utf8"))), spSources);
 });
+
+test("2026.12.13 personal-persona layout relays shared persona, preserves personalPersonaInstructions, normalizes .turn, and propagates verbosity", async t => {
+  const ppFixture = JSON.parse(await readFile(new URL("./fixtures/adapter-personal-persona.json", import.meta.url), "utf8"));
+  const ppNames = Object.keys(ppFixture.bundles);
+  const ppSources = Object.values(ppFixture.bundles);
+  const compiled = await compilePrompt("STD BASE", "/workspace", undefined, {
+    default: { text: "STD BASE", url: "https://example.test/prompt", revision: "rev-std", checkedAt: 10 },
+    gpt62: { text: "GPT62 BASE", url: "https://example.test/prompt?runtime=codex-gpt-6.2", revision: "rev-62", checkedAt: 10 },
+    gpt63: { text: "GPT63 BASE", url: "https://example.test/prompt?runtime=codex-gpt-6.3", revision: "rev-63", checkedAt: 10 },
+    primaryFamily: "gpt-6.3",
+  });
+  const agentDir = await enroll(t, compiled.prompt, compiled.bundle);
+  const patched = patchAdapterSources(ppSources, agentDir, "main");
+  const globals = {
+    unblockPromptCreateRequire: createRequire,
+    joinPresentSections: (...parts) => parts.filter(part => part?.trim()).join("\n\n"),
+    flattenCodexDynamicToolFunctions: specs => specs.flatMap(spec => spec.tools ?? [spec]),
+    normalizeLowercaseStringOrEmpty: value => value?.toLowerCase() ?? "",
+    asOptionalRecord: value => value && typeof value === "object" ? value : undefined,
+    shouldIncludeAgentHarnessRuntimeContext: () => true,
+    isMessageOnlyCodexSourceReply: () => false,
+    isCodexRingZeroThread: (params, hostSystemAgentActive) => Boolean(params.ringZero || hostSystemAgentActive),
+    readCodexConfigValue: (config, key) => config?.[key],
+    buildCodexBaseInstructions: () => "UPSTREAM STOCK OPENCLAW BASE",
+    usesManagedCollaboration: () => false,
+    buildCodexDefaultCollaborationPolicy: () => "<collaboration_mode>COLLAB</collaboration_mode>",
+    buildCodexRuntimeThreadConfigForRun: (_params, config) => config ?? {},
+    resolveDirectOnlyToolNamespaces: () => [],
+    resolveCodexThreadApprovalsReviewer: () => "user",
+    codexThreadSandboxOrPermissions: () => ({ sandbox: "read-only" }),
+    listToolPromptGuidance: () => [],
+    listRegisteredPluginAgentPromptGuidance: () => [],
+    buildCredentialSafetyPrompt: () => "NATIVE CREDENTIAL GUIDANCE",
+    buildDelegationGuidanceSection: () => [],
+    buildUiPresentationPrompt: () => undefined,
+    resolveMainSessionDelegationMode: () => "off",
+    resolveAgentWorkspaceMemoryRouting: () => ({ memoryToolNames: ["memory_search"], memoryToolRouted: true }),
+    prepareAgentWorkspaceContext: async () => ({
+      bootstrapFiles: [], contextFiles: [], promptContextFiles: [], memoryReferenceFiles: [], memoryToolRoutedBootstrapFiles: [],
+      personaFiles: [{ path: "USER.md", content: "PERSONAL USER", personalUser: true }],
+      instructionSnapshot: { files: ["AGENTS.md"], instructions: "NATIVE AGENTS" },
+      sharedPersonaInstructions: "SHARED PERSONA", personalPersonaInstructions: "PERSONAL PERSONA",
+      memoryRecallInstructions: "UPSTREAM MEMORY",
+    }),
+    renderCodexWorkspaceBootstrapPromptContext: () => "OPERATIONAL CONTEXT",
+    renderCodexWorkspaceMemoryInstructions: ({ memoryRecallInstructions }) => memoryRecallInstructions,
+    CODEX_NATIVE_PROJECT_DOC_BASENAMES: new Set(["agents.md"]),
+    CODEX_BOOTSTRAP_CONTEXT_ORDER: new Map(),
+    embeddedAgentLog: { warn: (...args) => { throw new Error(JSON.stringify(args)); } },
+    compactCatalogForSkillRead: (trimmed, includeFull) => `COMPACT(${includeFull}): ${trimmed}`,
+    withoutGatewayOnlySkillLocations: trimmed => trimmed,
+  };
+  const contexts = patched.map(source => {
+    const ctx = vm.createContext({ ...globals });
+    vm.runInContext(source.replace(/^import .*;\n/mu, "").replace("import.meta.url", '"file:///adapter.js"'), ctx);
+    return ctx;
+  });
+  const owner = name => contexts.find(ctx => typeof ctx[name] === "function");
+
+  const config = {
+    agents: { list: [{ id: "main", model: { primary: "openai/gpt-6.3-astra" } }] },
+    plugins: { entries: { "unblock-codex-prompt": { enabled: true, config: { frozenContext: true } } } },
+  };
+  const authoredOpts = {
+    config: { model_instructions_file: "/agent/codex-home/unblock-codex-prompt.md" },
+    nativeConfig: { config: { model_instructions_file: "/agent/codex-home/unblock-codex-prompt.md" }, origins: {} },
+    preparedRuntimePrompt: { modelProfile: { resolved: { common: { behavior: { chat: { defaults: { generation: { verbosity: "low" } } } } } } } },
+    cwd: "/project",
+    appServer: { start: {}, approvalPolicy: "never" },
+  };
+
+  // Full run: relays shared persona & skills, preserves personalPersonaInstructions & sessionProjectGuidance, propagates model_verbosity.
+  const params = {
+    agentId: "main", modelId: "openai/gpt-6.3-astra", extraSystemPrompt: "ROUTING", config,
+    prepareSessionProjectGuidance: async () => "PROJECT GUIDANCE",
+  };
+  const ws = await owner("buildCodexWorkspaceBootstrapContext").buildCodexWorkspaceBootstrapContext({
+    params, resolvedWorkspace: "/workspace", executionWorkspace: "/project", effectiveWorkspace: "/project",
+    sessionAgentId: "main", tools: [{ name: "session_project" }, { name: "skills_read" }],
+  });
+  assert.equal(ws.sharedPersonaInstructions, undefined);
+  assert.equal(ws.memoryInstructions, undefined);
+  assert.equal(ws.personalPersonaInstructions, "PERSONAL PERSONA");
+  assert.equal(ws.sessionProjectGuidance, "PROJECT GUIDANCE");
+  assert.equal(owner("buildCodexParentLocalInstructions").buildCodexParentLocalInstructions(params, ws.personalPersonaInstructions), "PERSONAL PERSONA");
+  assert.equal(owner("renderCodexSkillsInstructions").renderCodexSkillsInstructions({ attempt: params, skillsPrompt: "SKILL LIST", dynamicTools: [{ name: "skills_read" }] }), undefined);
+  const cfg = owner("buildCodexThreadConfiguration").buildCodexThreadConfiguration(params, authoredOpts);
+  assert.equal(cfg.config.model_verbosity, "low");
+  assert.match(cfg.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
+  assert.match(cfg.developerInstructions, /COMPACT\(true\): SKILL LIST/);
+  assert.match(cfg.developerInstructions, /SHARED PERSONA/);
+  assert.match(cfg.developerInstructions, /ROUTING/);
+  const placed = owner("placeCodexBaseInstructions").placeCodexBaseInstructions(params, authoredOpts, cfg.developerInstructions, { baseInstructions: "" });
+  assert.match(placed.baseInstructions, /^GPT63 BASE\n\n## Memory reference\n/);
+  assert.doesNotMatch(placed.developerInstructions, /UPSTREAM STOCK OPENCLAW BASE/);
+
+  // Lightweight run clears personalPersonaInstructions and sessionProjectGuidance too.
+  const lightWs = await owner("buildCodexWorkspaceBootstrapContext").buildCodexWorkspaceBootstrapContext({
+    params: { ...params, bootstrapContextMode: "lightweight" }, resolvedWorkspace: "/workspace",
+    executionWorkspace: "/project", effectiveWorkspace: "/project", sessionAgentId: "main", tools: [{ name: "session_project" }],
+  });
+  assert.equal(lightWs.personalPersonaInstructions, undefined);
+  assert.equal(lightWs.sessionProjectGuidance, undefined);
+
+  // Split .turn normalization still applies on 2026.12.13.
+  const turnBlock = "You are in a Slack channel. Be a good group participant: mostly lurk and follow the conversation; reply only when directly addressed or you can add clear value. Emoji reactions are welcome when available. Reply NO_REPLY.";
+  const split = owner("splitCodexExtraSystemPrompt").splitCodexExtraSystemPrompt({
+    ...params,
+    extraSystemPrompt: `PERSISTENT\n\n${turnBlock}`,
+    extraSystemPromptTurnContext: { start: 12, text: turnBlock },
+  });
+  assert.equal(split.persistent, "PERSISTENT");
+  assert.equal(split.turn, "You are in a Slack channel. Reply NO_REPLY.");
+
+  // Hash-change fail-closed guards cover changed 2026.12.13 functions.
+  for (const name of ["buildDeveloperInstructions", "prepareCodexAttemptContext", "buildCodexParentLocalInstructions", "buildCodexThreadConfiguration", "refreshCodexThreadInstructions"]) {
+    const mutated = ppSources.map(s => s.replace(`function ${name}(`, `function ${name}(/* changed */`));
+    assert.throws(() => patchAdapterSources(mutated, agentDir, "main"), /Unsupported Codex context assembly/);
+  }
+  for (const name of ["buildTurnStartParams", "buildCodexTemporalAdditionalContext", "resumeExistingCodexThread"]) {
+    const mutated = ppSources.map(s => s.replace(`function ${name}(`, `function ${name}(/* changed */`));
+    assert.throws(() => patchAdapterSources(mutated, agentDir, "main"), /Unsupported Codex operational context/);
+  }
+
+  // Full install, idempotence, and byte-exact restore on 2026.12.13 package layout.
+  const root = await mkdtemp(join(await realpath(tmpdir()), "adapter-2026-12-13-"));
+  t.after(() => rm(root, { recursive: true }));
+  const pkgDir = join(root, "codex");
+  const installAgentDir = join(root, "agent");
+  await mkdir(join(installAgentDir, "codex-home"), { recursive: true });
+  await mkdir(join(pkgDir, "dist", ".setup"), { recursive: true });
+  await writeFile(join(pkgDir, "package.json"), JSON.stringify({ name: "@openclaw/codex", version: "2026.12.13" }));
+  for (const [i, name] of ppNames.entries()) await writeFile(join(pkgDir, "dist", ".setup", name), ppSources[i]);
+  const plan = await prepareAdapter(installAgentDir, "main", pkgDir);
+  await installAdapter(installAgentDir, plan);
+  const st = await adapterStatus(installAgentDir);
+  assert.equal(st.installed, true);
+  assert.equal(st.packageVersion, "2026.12.13");
+  assert.equal(st.bridgeCurrent, true);
+  assert.equal((await installAdapter(installAgentDir, await prepareAdapter(installAgentDir, "main", undefined))).adapterChanged, false);
+  await restoreAdapter(installAgentDir);
+  assert.deepEqual(await Promise.all(ppNames.map(name => readFile(join(pkgDir, "dist", ".setup", name), "utf8"))), ppSources);
+});
