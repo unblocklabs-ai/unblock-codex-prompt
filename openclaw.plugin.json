@@ -1,7 +1,7 @@
 {
   "id": "unblock-codex-prompt",
   "name": "Unblock Codex Prompt",
-  "version": "0.8.5",
+  "version": "0.8.6",
   "description": "Maintain an agent-scoped fleet prompt for Codex (model_instructions_file), Claude CLI (before_prompt_build systemPrompt), and OpenClaw embedded harness (before_prompt_build prependSystemContext).",
   "activation": {
     "onStartup": true
@@ -73,7 +73,7 @@
     },
     "suppressExplicitDelegationPrompt": {
       "label": "Compact managed Codex instructions",
-      "help": "Manage a model_catalog_json override: suppress explicit-only delegation and Default-mode prose, trim role introductions and compact full-access/never-approval text. Runtime mechanics and permissions are unchanged. Refreshed daily from the configured provider (or Codex's populated models_cache.json on default/OAuth homes without a custom model_provider). Requires frozenContext. Generated-file edits are replaced on refresh."
+      "help": "Manage a model_catalog_json override: suppress explicit-only delegation and Default-mode prose, trim role introductions and compact full-access/never-approval text. Runtime mechanics and permissions are unchanged. Refreshed daily from the configured provider or openai_base_url (or Codex's populated models_cache.json on default/OAuth homes without a custom provider/base URL), and refused if any configured Codex model is missing. Disabling restores the managed pointer on startup, sync, or refresh. Requires frozenContext. Generated-file edits are replaced on refresh."
     },
     "disabledCodexSkills": {
       "label": "Codex skills to remove",

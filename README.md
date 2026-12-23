@@ -547,8 +547,15 @@ existing `env_key` credential when `model_provider` is configured in `config.tom
 managed model cache supplies only the client-version query parameter). On default
 or OAuth Codex homes with no custom `model_provider`, the plugin reads Codex's
 own populated `models_cache.json` directly so `suppressExplicitDelegationPrompt`
-also works without API-key auth. The catalog must contain a full Codex `models`
-array, not only an OpenAI-style `data` list.
+also works without API-key auth. When `openai_base_url` is set (in `config.toml`
+or `plugins.entries.codex.config.appServer.args`), the plugin fetches live from
+`<openai_base_url>/models` using `OPENAI_API_KEY` (or an explicit `[model_providers.<name>]`
+`env_key`) and never falls back to a stale `models_cache.json`. The catalog must
+contain a full Codex `models` array (not only an OpenAI-style `data` list) and
+must include every Codex model configured for the managed agent; incomplete or
+stale catalogs are refused before writing `model_catalog_json`. Disabling
+`suppressExplicitDelegationPrompt` restores the managed `model_catalog_json`
+pointer on Gateway startup, `sync`, or `refresh`.
 
 The existing `suppressExplicitDelegationPrompt` opt-in manages these fields on
 each model, preserving unrelated metadata and other permission/mode messages:

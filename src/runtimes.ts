@@ -83,6 +83,26 @@ export function detectConfiguredRuntimes(config: OpenClawConfig, agentId: string
 }
 
 const NON_OPENCLAW_PROVIDERS = new Set(["claude-cli", "codex", "openai-codex", "codex-cli"]);
+const CODEX_FALLBACK_PROVIDERS = new Set(["openai", "openai-codex", "codex", "codex-cli", "codex-lb"]);
+
+/**
+ * Bare model slugs (e.g. `gpt-6.3-astra`) that this agent is configured to run on Codex.
+ * Uses OpenClaw's policy resolver when available; otherwise narrows to Codex/OpenAI providers.
+ */
+export function configuredCodexModelSlugs(config: OpenClawConfig, agentId: string, resolve: PolicyResolver | undefined): string[] {
+  const { detections } = detectConfiguredRuntimes(config, agentId, resolve);
+  const slugs = new Set<string>();
+  for (const { ref, runtime } of detections) {
+    const slash = ref.indexOf("/");
+    const provider = slash > 0 ? ref.slice(0, slash).trim().toLowerCase() : undefined;
+    const slug = (slash > 0 ? ref.slice(slash + 1) : ref).trim();
+    if (!slug) continue;
+    if (resolve ? runtime === "codex" : (!provider || CODEX_FALLBACK_PROVIDERS.has(provider))) {
+      slugs.add(slug);
+    }
+  }
+  return [...slugs];
+}
 
 /**
  * Returns true ONLY when OpenClaw's policy resolver explicitly resolves the active turn's

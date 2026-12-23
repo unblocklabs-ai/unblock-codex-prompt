@@ -3,7 +3,7 @@ import test from "node:test";
 import { mkdtemp, mkdir, readFile, writeFile, realpath } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { CATALOG_REFRESH_MS, patchCatalog, fetchUpstreamCatalog, refreshCatalog, restoreCatalog, catalogStatus, startCatalogRefresh } from "../dist/catalog.js";
+import { CATALOG_REFRESH_MS, patchCatalog, fetchUpstreamCatalog, extractCodexAppServerHints, refreshCatalog, restoreCatalog, catalogStatus, startCatalogRefresh } from "../dist/catalog.js";
 import { syncPrompt } from "../dist/manager.js";
 import { readPromptPointer } from "../dist/toml.js";
 
@@ -140,4 +140,95 @@ test("daily timer catches up on startup, retries failures hourly and stops clean
   assert.deepEqual(errors, [{ error: failure, retryAt: Date.now() + 60 * 60 * 1000 }]);
   t.mock.timers.tick(60 * 60 * 1000); await flush(); assert.equal(calls, 3);
   await stop(); t.mock.timers.tick(CATALOG_REFRESH_MS); await flush(); assert.equal(calls, 3);
+});
+
+test("openai_base_url (config.toml or appServer args) fetches live with OPENAI_API_KEY, prefers newer appServer clientVersion, and never falls back to stale models_cache.json", async () => {
+  const { agentDir, home } = await fixture();
+  const staleCache = {
+    client_version: "0.153.4",
+    models: [{ slug: "gpt-6-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "stale" } }],
+  };
+  await writeFile(join(home, "models_cache.json"), JSON.stringify(staleCache));
+  const hints = extractCodexAppServerHints({
+    plugins: {
+      entries: {
+        codex: {
+          config: {
+            appServer: {
+              command: "/Users/agent/.openclaw/tools/codex-0.177.3/node_modules/@openai/codex-darwin-arm64/vendor/aarch64-apple-darwin/bin/codex",
+              args: ["app-server", "-c", 'openai_base_url="http://192.168.1.27:2455/backend-api/codex"', "--listen", "stdio://"],
+            },
+          },
+        },
+      },
+    },
+  });
+  assert.deepEqual(hints, { clientVersion: "0.177.3", appServerOpenAiBaseUrl: "http://192.168.1.27:2455/backend-api/codex" });
+  const tomlConfig = 'model_provider = "openai"\nopenai_base_url = "http://192.168.1.27:2455/backend-api/codex"\n';
+  const prevOpenAiKey = process.env.OPENAI_API_KEY;
+  delete process.env.OPENAI_API_KEY;
+  try {
+    // Missing OPENAI_API_KEY with a stale Oct cache (0.153.4 < 0.177.3) must fail closed.
+    await assert.rejects(fetchUpstreamCatalog(agentDir, tomlConfig), /openai_base_url requires OPENAI_API_KEY/);
+    await assert.rejects(fetchUpstreamCatalog(agentDir, "", fetch, hints), /openai_base_url requires OPENAI_API_KEY/);
+    // Non-openai model_provider without a [model_providers.<name>] table must also fail closed.
+    await assert.rejects(fetchUpstreamCatalog(agentDir, 'model_provider = "codex-lb"\n'), /requires a provider base_url and existing env_key/);
+    // When models_cache.json matches the running Codex version (0.177.3), openai_base_url without OPENAI_API_KEY can use it.
+    const currentCache = {
+      client_version: "0.177.3",
+      models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "current-cache" } }],
+    };
+    await writeFile(join(home, "models_cache.json"), JSON.stringify(currentCache));
+    assert.deepEqual(await fetchUpstreamCatalog(agentDir, tomlConfig, fetch, hints), currentCache);
+    // Restore stale cache and verify OPENAI_API_KEY fetches live with the newer 0.177.3 clientVersion.
+    await writeFile(join(home, "models_cache.json"), JSON.stringify(staleCache));
+
+    process.env.OPENAI_API_KEY = "openai-fixture-key";
+    const freshCatalog = {
+      models: [{ slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "live" } }],
+    };
+    const fetched = await fetchUpstreamCatalog(agentDir, tomlConfig, async (url, options) => {
+      assert.equal(String(url), "http://192.168.1.27:2455/backend-api/codex/models?client_version=0.177.3");
+      assert.equal(options.headers.Authorization, "Bearer openai-fixture-key");
+      return Response.json(freshCatalog);
+    }, hints);
+    assert.deepEqual(fetched, freshCatalog);
+  } finally {
+    if (prevOpenAiKey === undefined) delete process.env.OPENAI_API_KEY;
+    else process.env.OPENAI_API_KEY = prevOpenAiKey;
+  }
+});
+
+test("refreshCatalog refuses incomplete or stale catalogs missing configured Codex models without writing config.toml", async () => {
+  const { agentDir, home } = await fixture();
+  const configPath = join(home, "config.toml");
+  const staleCache = {
+    client_version: "0.153.4",
+    models: [{ slug: "gpt-6-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "stale" } }],
+  };
+  await writeFile(join(home, "models_cache.json"), JSON.stringify(staleCache));
+  await assert.rejects(
+    refreshCatalog(agentDir, { now: 1000, requiredModels: ["gpt-6.3-astra", "gpt-6.2-sol"] }),
+    /Catalog is missing configured Codex models; refusing incomplete catalog/,
+  );
+  assert.equal((await catalogStatus(agentDir)).enabled, false);
+  assert.equal(readPromptPointer(await readFile(configPath, "utf8"), "model_catalog_json"), null);
+
+  const completeCatalog = {
+    models: [
+      { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "t63" } },
+      { slug: "gpt-6.2-sol", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "t62" } },
+    ],
+  };
+  const ok = await refreshCatalog(agentDir, { fetchCatalog: async () => completeCatalog, now: 2000, requiredModels: ["gpt-6.3-astra", "gpt-6.2-sol"] });
+  assert.equal(ok.changed, true);
+  assert.equal(ok.modelCount, 2);
+  const goodPath = join(home, "unblock-codex-models.json");
+  const goodBytes = await readFile(goodPath, "utf8");
+  // Subsequent incomplete refresh retains the last good catalog.
+  await assert.rejects(
+    refreshCatalog(agentDir, { fetchCatalog: async () => staleCache, now: 3000, requiredModels: ["gpt-6.3-astra", "gpt-6.2-sol"] }),
+    /Catalog is missing configured Codex models/,
+  );
+  assert.equal(await readFile(goodPath, "utf8"), goodBytes);
 });

@@ -236,3 +236,76 @@ test("remote-only CLI sync installs both prompt replacements; refresh and restor
     assert.equal(await readFile(join(packageDir, "dist", name), "utf8"), source + (name.startsWith("thread-requests-") ? "\nexport { buildDeveloperInstructions };\n" : ""));
   }
 });
+
+test("service refuses incomplete stale OAuth catalog for configured Codex models and auto-restores model_catalog_json when suppressExplicitDelegationPrompt is disabled", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 10_000 });
+  const root = await mkdtemp(join(await realpath(tmpdir()), "catalog-lifecycle-"));
+  const url = "https://example.test/prompt";
+  const initial = "INITIAL BASE";
+  const compiled = await compilePrompt(initial, root);
+  compiled.bundle.remotePrompt = { url, revision: sha256(initial), checkedAt: 10_000 };
+  compiled.bundle.codexDefaultPolicy = { url, revision: sha256(initial), checkedAt: 10_000 };
+  compiled.bundle.codexGpt62Policy = { url: `${url}?runtime=codex-gpt-6.2`, revision: sha256(initial), checkedAt: 10_000 };
+  compiled.bundle.codexGpt63Policy = { url: `${url}?runtime=codex-gpt-6.3`, revision: sha256(initial), checkedAt: 10_000 };
+  await syncPrompt({ agentDir: root, ...compiled });
+  const home = join(root, "codex-home");
+  const configPath = join(home, "config.toml");
+
+  // 1. Stale models_cache.json missing configured gpt-6.3-astra must be refused with a safe error.
+  await writeFile(join(home, "models_cache.json"), JSON.stringify({
+    client_version: "0.153.4",
+    models: [{ slug: "gpt-6-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "stale" } }],
+  }));
+  let service;
+  const resolveModelRuntimePolicy = ({ provider }) => provider === "openai" ? { policy: { id: "codex" } } : undefined;
+  plugin.register({
+    runtime: { modelConfig: { resolveModelRuntimePolicy } },
+    registerService: value => { service = value; },
+    registerCli() {},
+  });
+  const baseConfig = (suppress) => ({
+    agents: {
+      defaults: { model: { primary: "openai/gpt-6.3-astra", fallbacks: ["openai/gpt-6.2-sol"] } },
+      list: [{ id: "main", agentDir: root, workspace: root }],
+    },
+    plugins: {
+      entries: {
+        "unblock-codex-prompt": { enabled: true, config: { frozenContext: true, suppressExplicitDelegationPrompt: suppress, promptUrl: url } },
+      },
+    },
+  });
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async target => {
+    const runtime = new URL(String(target)).searchParams.get("runtime");
+    return new Response(initial, { headers: { "content-type": "text/plain", "x-prompt-revision": sha256(initial), ...runtime ? { "x-prompt-runtime": runtime } : {} } });
+  };
+  t.after(async () => { await service?.stop(); globalThis.fetch = originalFetch; });
+
+  const nextError = Promise.withResolvers();
+  await service.start({ config: baseConfig(true), logger: { info() {}, error: value => { if (value.includes("daily refresh incomplete")) nextError.resolve(value); } } });
+  t.mock.timers.tick(0);
+  const errLine = await nextError.promise;
+  assert.match(errLine, /catalog: Catalog is missing configured Codex models; refusing incomplete catalog/);
+  assert.equal(readPromptPointer(await readFile(configPath, "utf8"), "model_catalog_json"), null);
+  await service.stop();
+
+  // 2. Once a complete catalog is installed, disabling suppressExplicitDelegationPrompt restores config.toml on startup.
+  await writeFile(join(home, "models_cache.json"), JSON.stringify({
+    client_version: "0.177.3",
+    models: [
+      { slug: "gpt-6.3-astra", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "t63" } },
+      { slug: "gpt-6.2-sol", supported_reasoning_levels: [{ effort: "medium" }], model_messages: { instructions_template: "t62" } },
+    ],
+  }));
+  const refreshed = Promise.withResolvers();
+  await service.start({ config: baseConfig(true), logger: { info: v => { if (v.includes("daily refresh")) refreshed.resolve(v); }, error: v => { if (v.includes("daily refresh incomplete")) refreshed.resolve(v); } } });
+  t.mock.timers.tick(0);
+  await refreshed.promise;
+  assert.equal(readPromptPointer(await readFile(configPath, "utf8"), "model_catalog_json"), join(home, "unblock-codex-models.json"));
+  await service.stop();
+
+  const infos = [];
+  await service.start({ config: baseConfig(false), logger: { info: v => infos.push(v), error() {} } });
+  assert.equal(readPromptPointer(await readFile(configPath, "utf8"), "model_catalog_json"), null);
+  assert.ok(infos.some(v => v.includes("codex catalog restored")));
+});

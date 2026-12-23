@@ -8,12 +8,12 @@ import { bootstrapMaxChars, buildClaudeSystemPrompt, bootstrapTotalMaxChars, inc
 import { fetchAndCompile } from "./compiler.js";
 import { managedTargetAgent } from "./managed-target.js";
 import { readClaudeManagedContext, readCodexBaseInstructions, readFrozenPolicy, readOpenClawManagedPolicy } from "./runtime.js";
-import { detectConfiguredRuntimes, isOpenClawEmbeddedTurn, runtimePolicyResolver } from "./runtimes.js";
+import { configuredCodexModelSlugs, detectConfiguredRuntimes, isOpenClawEmbeddedTurn, runtimePolicyResolver } from "./runtimes.js";
 import { policyFetchers } from "./remote.js";
 import { parseClaudePolicy, parseOpenClawPolicy, parseStoredPolicy, readOptional } from "./manager.js";
 import { configuredCodexModelFamily, parseCodexModelFamily } from "./model-family.js";
 import { isAbsolute, join } from "node:path";
-import { CATALOG_REFRESH_MS, catalogStatus, refreshCatalog, restoreCatalog, startCatalogRefresh } from "./catalog.js";
+import { CATALOG_REFRESH_MS, catalogStatus, extractCodexAppServerHints, refreshCatalog, restoreCatalog, startCatalogRefresh } from "./catalog.js";
 import { codexSkillsStatus, refreshCodexSkills, removeCodexSkills } from "./skills.js";
 import { refreshFailure } from "./refresh-error.js";
 import { assertDedicatedCodexHome, configuredCodexHome } from "./codex-home.js";
@@ -49,7 +49,21 @@ function codexPoliciesReceipt(bundle: unknown) {
   return { primaryFamily, ...standard ? { default: standard } : {}, ...gpt62 ? { "gpt-6.2": gpt62 } : {}, ...gpt63 ? { "gpt-6.3": gpt63 } : {} };
 }
 
-async function refresh(target: Target, automatic = false) {
+function catalogRefreshOptions(target: Target, resolve: ReturnType<typeof runtimePolicyResolver>) {
+  return {
+    ...extractCodexAppServerHints(target.config),
+    requiredModels: configuredCodexModelSlugs(target.config, target.settings.agentId, resolve),
+  };
+}
+
+async function reconcileDisabledCatalog(agentDir: string) {
+  const current = await catalogStatus(agentDir);
+  if (!current.enabled && !current.pointerMatches) return undefined;
+  await restoreCatalog(agentDir);
+  return { restored: true, restartRequired: current.pointerMatches };
+}
+
+async function refresh(target: Target, automatic = false, resolve?: ReturnType<typeof runtimePolicyResolver>) {
   const failures: unknown[] = [];
   const enrollment = await readEnrollment(target.agentDir);
   const codex = enrollment?.active && codexEnrolled(enrollment);
@@ -59,7 +73,9 @@ async function refresh(target: Target, automatic = false) {
   let skills;
   // Attempt each owned component independently, sequentially because they share the enrollment lock.
   if (codex && target.settings.suppressExplicitDelegationPrompt) {
-    try { catalog = await refreshCatalog(target.agentDir, { automatic }); } catch (error) { failures.push(refreshFailure("catalog", error)); }
+    try { catalog = await refreshCatalog(target.agentDir, { automatic, ...catalogRefreshOptions(target, resolve) }); } catch (error) { failures.push(refreshFailure("catalog", error)); }
+  } else if (codex) {
+    try { catalog = await reconcileDisabledCatalog(target.agentDir); } catch (error) { failures.push(refreshFailure("catalog", error)); }
   }
   const primaryFamily = configuredCodexModelFamily(target.config, target.settings.agentId);
   try { prompt = await refreshSharedPrompt(target.agentDir, policyFetchers(target.settings.promptUrl), Date.now(), { primaryFamily }); } catch (error) { failures.push(refreshFailure("shared prompt", error)); }
@@ -187,6 +203,14 @@ export default definePluginEntry({
           // Remote Codex plugins can add skills at any time; reconcile before app-servers start.
           try { ctx.logger.info(`${PLUGIN_ID}: codex skills ${JSON.stringify(await refreshCodexSkills(target.agentDir, target.settings.disabledCodexSkills))}`); }
           catch (error) { ctx.logger.error(`${PLUGIN_ID}: codex skills not applied: ${error instanceof Error ? error.message : String(error)}`); }
+          if (!target.settings.suppressExplicitDelegationPrompt) {
+            try {
+              const restored = await reconcileDisabledCatalog(target.agentDir);
+              if (restored) ctx.logger.info(`${PLUGIN_ID}: codex catalog restored ${JSON.stringify(restored)}`);
+            } catch (error) {
+              ctx.logger.error(`${PLUGIN_ID}: codex catalog not restored: ${refreshFailure("catalog", error).message}`);
+            }
+          }
         }
         if (result.enrolled && result.codexConfigError) {
           ctx.logger.error(`${PLUGIN_ID}: Codex management is not effective: ${result.codexConfigError}`);
@@ -231,7 +255,7 @@ export default definePluginEntry({
             checkedAt ? checkedAt + CATALOG_REFRESH_MS : 0,
             Date.now() + CATALOG_REFRESH_MS);
           stopCatalogRefresh = startCatalogRefresh(async () => {
-            const refreshed = await refresh(target, true);
+            const refreshed = await refresh(target, true, runtimePolicyResolver(api));
             ctx.logger.info(`${PLUGIN_ID}: daily refresh ${JSON.stringify(refreshed)}`);
             if (refreshed.prompt && "codexGpt63Skipped" in refreshed.prompt && refreshed.prompt.codexGpt63Skipped) {
               ctx.logger.warn(`${PLUGIN_ID}: codex-gpt-6.3 policy refresh skipped (Worker does not serve runtime=codex-gpt-6.3 yet); deploy the fleet-prompt Worker`);
@@ -310,10 +334,10 @@ export default definePluginEntry({
           const enrollment = await readEnrollment(target.agentDir);
           if (!enrollment?.active || !codexEnrolled(enrollment)) throw new Error("The model catalog applies only to active Codex enrollment");
           resolveCodexHome(target, enrollment);
-          console.log(JSON.stringify(await refreshCatalog(target.agentDir), null, 2));
+          console.log(JSON.stringify(await refreshCatalog(target.agentDir, catalogRefreshOptions(target, runtimePolicyResolver(api))), null, 2));
         });
       root.command("refresh").description("Refresh remote prompt, enabled catalog and codex skills without rereading frozen agent context")
-        .action(async () => console.log(JSON.stringify(await refresh(await resolveTarget(config)), null, 2)));
+        .action(async () => console.log(JSON.stringify(await refresh(await resolveTarget(config), false, runtimePolicyResolver(api)), null, 2)));
       const sync = root.command("sync").description("Explicitly refresh the prompt snapshot, install the reviewed Codex adapter and enable Claude CLI / OpenClaw prompts for configured runtimes")
         .option("--adopt", "Take ownership of an existing custom prompt pointer")
         .option("--codex-plugin-dir <path>", "Verified official Codex package directory (auto-discovered via openclaw plugins inspect codex when omitted)")
@@ -362,7 +386,11 @@ export default definePluginEntry({
         const result = await syncPrompt({ ...target, ...compiled, ...codexHome ? { codexHome } : {} }, { adopt: options.adopt === true, runtimes, expectedRuntimes: enrolled });
         const adapter = codexPlan ? await installAdapter(target.agentDir, codexPlan) : undefined;
         const legacyClaudeCoreRestored = legacyClaude.files.length ? await applyClaudeRestore(legacyClaude) : undefined;
-        const catalog = codex && target.settings.suppressExplicitDelegationPrompt ? await refreshCatalog(target.agentDir) : undefined;
+        const catalog = codex
+          ? (target.settings.suppressExplicitDelegationPrompt
+            ? await refreshCatalog(target.agentDir, catalogRefreshOptions(target, runtimePolicyResolver(api)))
+            : await reconcileDisabledCatalog(target.agentDir))
+          : undefined;
         const codexSkills = codex ? await refreshCodexSkills(target.agentDir, target.settings.disabledCodexSkills) : undefined;
         const activation = legacyClaudeCoreRestored
           ? `${result.activation} The 0.4 Claude CLI patch was removed from OpenClaw core: restart the Gateway to reload the restored core.`
